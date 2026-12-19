@@ -1,3 +1,4 @@
+import { fillIn } from "./credentials.ts";
 import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { erase, FINAL, loadState, record, RETENTION_MS, save, sendDb, type State } from "./store.ts";
@@ -113,14 +114,20 @@ async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>):
 /** One request to the destination. Never throws: a failure is an outcome. */
 async function deliver(ctx: Ctx, state: State, attempt: number): Promise<Outcome> {
   const { spec } = state;
-  const headers = new Headers(spec.headers);
+  // Credentials are read now, not when the send was registered: a token replaced since then is the one that goes.
+  const filled = await fillIn(ctx, spec.headers, spec.body).catch((error: unknown) => ({ failed: error }));
+  if ("failed" in filled) return { status_code: null, error: "Não foi possível ler as credenciais.", response_body: null };
+  if ("missing" in filled) {
+    return { status_code: null, error: `Credencial não cadastrada: ${filled.missing.join(", ")}. A requisição não foi feita.`, response_body: null };
+  }
+  const headers = new Headers(filled.headers);
   headers.set("X-Edge-Send-Id", state.id);
   headers.set("X-Edge-Send-Run", String(state.run));
   headers.set("X-Edge-Send-Attempt", String(attempt));
   try {
     return await within(spec.timeout * 1000, async (signal) => {
       // A redirect is not followed: it could lead where a send is not allowed to go. It counts as a failure.
-      const response = await ctx.http.fetch(spec.url, { method: spec.method, headers, body: spec.body ?? undefined, redirect: "manual", signal });
+      const response = await ctx.http.fetch(spec.url, { method: spec.method, headers, body: filled.body ?? undefined, redirect: "manual", signal });
       return { status_code: response.status, error: null, response_body: await head(response) };
     });
   } catch (error) {

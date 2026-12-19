@@ -149,7 +149,7 @@ async function drawList() {
 
   const head = h("div", { class: "head" },
     h("div", null, h("h2", null, "Disparos"), h("p", { class: "lead" }, "Requisições HTTPS agendadas: cada uma é enviada no seu horário, repetida em caso de falha e, se for recorrente, de tempos em tempos.")),
-    h("a", { class: "btn primary w", href: "#/novo" }, icon("plus"), "Novo disparo"));
+    h("div", { class: "actions" }, h("a", { class: "btn", href: "#/credenciais" }, "Credenciais"), h("a", { class: "btn primary w", href: "#/novo" }, icon("plus"), "Novo disparo")));
   const filters = h("div", { class: "filters" },
     search,
     select("status", "Estado", [["", "Todos os estados"], ...Object.entries(STATES).map(([value, [text]]) => [value, text])]),
@@ -278,8 +278,9 @@ function drawForm(send) {
         headerRows,
         h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), "Adicionar header"),
         h("p", { class: "help" }, editing ? `Os valores guardados não são mostrados. Deixe ${MASK} para manter o valor, ou digite um novo.` : "Os valores ficam guardados e nunca mais são mostrados."),
+        h("p", { class: "help" }, "Para um token, prefira uma credencial: escreva ", code("Bearer {{NOME}}"), " e cadastre o valor em ", h("a", { href: "#/credenciais" }, "Credenciais"), ". Trocar o token lá vale para todos os disparos que o usam."),
         h("p", { class: "err", data: { err: "headers" } })),
-      fld("Corpo", body, { key: "body", help: "Enviado como está, até 64 KB." })),
+      fld("Corpo", body, { key: "body", help: "Enviado como está, até 64 KB. {{NOME}} é trocado pelo valor da credencial com esse nome na hora do envio." })),
     h("section", { class: "panel" },
       h("h3", null, "Quando"),
       fld("Primeiro disparo", time, { key: "time", help: "No horário deste navegador. Em branco, dispara assim que for cadastrado." }),
@@ -409,12 +410,62 @@ async function drawHistory(id, trail) {
       h("button", { class: "btn", type: "button", disabled: !next, onclick: () => drawHistory(id, [...trail, next]) }, "Mais antigas", icon("right"))));
 }
 
+// ---- Credentials ----
+
+async function drawCredentials() {
+  const root = $("view");
+  const mine = ++asked;
+  const result = await call("GET", "/credentials");
+  if (mine !== asked) return;
+  const back = h("a", { class: "back", href: "#/" }, icon("left", 14), "Disparos");
+  const head = h("div", { class: "head" }, h("div", null, h("h2", null, "Credenciais"),
+    h("p", { class: "lead" }, "Tokens e chaves guardados uma vez e usados nos disparos pelo nome: escreva ", code("{{NOME}}"), " no valor de um header ou no corpo, e o nome é trocado pelo valor na hora de cada envio. O valor nunca mais é mostrado, para ninguém.")));
+  if (!result.ok) return fill(root, back, head, blank("Não foi possível carregar as credenciais.", problem(result)));
+
+  const save = async (form, name, value) => {
+    const answer = await call("PUT", `/credentials/${encodeURIComponent(name)}`, { value });
+    if (!answer.ok) return showErrors(form, answer);
+    toast(`Credencial ${name} salva.`);
+    drawCredentials();
+  };
+  const name = h("input", { type: "text", placeholder: "TOKEN_DO_APP", maxLength: 64, autocomplete: "off", spellcheck: false, oninput: () => (name.value = name.value.toUpperCase()) });
+  const value = h("input", { type: "password", placeholder: "O valor do token ou da chave", autocomplete: "new-password" });
+  const bar = h("form", { class: "addbar w", onsubmit: (event) => {
+    event.preventDefault();
+    save(bar, name.value.trim(), value.value);
+  } },
+    fld("Nome", name, { key: "name", help: "Maiúsculas, números e _." }),
+    fld("Valor", value, { key: "value" }),
+    h("button", { class: "btn primary", type: "submit" }, icon("plus"), "Salvar"));
+
+  const rows = result.data.credentials.map((row) => h("tr", null,
+    h("td", { class: "mono" }, `{{${row.name}}}`),
+    h("td", null, row.updated_by, h("span", { class: "sub2" }, when(row.updated_at))),
+    h("td", { class: "acts" },
+      h("button", { class: "btn sm w", type: "button", onclick: () => {
+        name.value = row.name;
+        value.value = "";
+        value.focus();
+        toast(`Digite o novo valor de ${row.name} e salve.`);
+      } }, "Trocar valor"),
+      h("button", { class: "btn sm danger w", type: "button", onclick: () =>
+        confirmModal("Excluir credencial", `Excluir ${row.name}? Os disparos que usam {{${row.name}}} passam a falhar, sem fazer a requisição, até ela ser cadastrada de novo.`, "Excluir", async () => {
+          const answer = await call("DELETE", `/credentials/${encodeURIComponent(row.name)}`);
+          toast(answer.ok ? "Credencial excluída." : problem(answer));
+          drawCredentials();
+        }) }, "Excluir"))));
+
+  fill(root, back, head, bar,
+    rows.length > 0 ? table(["Como usar", "Alterada por", ""], rows) : blank("Nenhuma credencial.", "Cadastre a primeira para usá-la nos disparos."));
+}
+
 // ---- Start ----
 
 function route() {
   closeModal();
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "novo") return canEdit() ? drawForm(null) : (location.hash = "#/");
+  if (parts[0] === "credenciais") return drawCredentials();
   if (parts[0] === "s" && parts[1]) return drawSend(parts[1], parts[2] === "editar");
   return drawList();
 }

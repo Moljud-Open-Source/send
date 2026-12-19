@@ -1,6 +1,7 @@
 import type { Server } from "../deps/server.ts";
 import type { SqlParam } from "../deps/databases.ts";
 import { guarded, type User } from "./auth.ts";
+import { missing, placeholders } from "./credentials.ts";
 import type { Ctx } from "./http.ts";
 import { empty, fail, json, readBody, seconds } from "./http.ts";
 import { arm, LATE_START_MS, schedule } from "./runner.ts";
@@ -43,6 +44,15 @@ type IndexRow = {
 };
 
 export function sendRoutes(server: Server, ctx: Ctx): void {
+  /** The answer for a send that refers to credentials nobody registered, or null when all exist. */
+  async function unknownCredentials(spec: Spec): Promise<Response | null> {
+    const absent = await missing(ctx, placeholders([...Object.values(spec.headers), spec.body]));
+    if (absent.length === 0) return null;
+    const names = absent.map((name) => `{{${name}}}`).join(", ");
+    const inHeaders = placeholders(Object.values(spec.headers)).some((name) => absent.includes(name));
+    return fail(400, "invalid_request", `Credencial não cadastrada: ${names}.`, { [inHeaders ? "headers" : "body"]: `Não existe a credencial ${names}. Cadastre-a em Credenciais antes.` });
+  }
+
   /** The send of a route, with its database, or the answer to give instead. */
   async function find(id: string) {
     if (!ID.test(id)) return notFound();
@@ -60,8 +70,11 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     if (id === null) fields.id = "Use letras minúsculas, números, - e _, até 128 caracteres.";
     if (id === null || "fields" in checked) return fail(400, "invalid_request", "Há campos inválidos.", fields);
 
-    const now = Date.now();
     const { spec } = checked;
+    const refused = await unknownCredentials(spec);
+    if (refused) return refused;
+
+    const now = Date.now();
     const state: State = {
       id, spec, anchor: spec.time === null ? now : spec.time * 1000, status: "agendado", run: 0, attempt: 0, runs_done: 0, next_run: null,
       created_by: user.email, created_at: now, finished_at: null, last_status_code: null, rev: 0, stale: false,
@@ -172,8 +185,10 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     const checked = checkSpec({ ...current, ...body, ...(headers === undefined ? {} : { headers }), id: undefined });
     if ("fields" in checked) return fail(400, "invalid_request", "Há campos inválidos.", checked.fields);
 
-    const now = Date.now();
     const spec: Spec = checked.spec;
+    const refused = await unknownCredentials(spec);
+    if (refused) return refused;
+    const now = Date.now();
     // A new time or recurrence starts the schedule over; anything else keeps the run it was waiting for.
     const rescheduled = "time" in body || "recurrence" in body;
     state.spec = spec;

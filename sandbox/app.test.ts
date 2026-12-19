@@ -375,6 +375,39 @@ export default function ({ test, assert }: Tests) {
     assert.equal([(third.executions as Json[]).map((row) => row.attempt), third.next_cursor], [[1], null]);
   });
 
+  scene("credentials are set once, never shown, and swapped into headers and body at each delivery", async (app, world) => {
+    const put = (name: string, value: unknown, token = ANA) => call(app, "PUT", `/credentials/${name}`, { value }, token);
+    const send = { id: "com-credencial", time: soon(), headers: { Authorization: "Bearer {{TOKEN_DO_APP}}", "X-Livre": "{{nao_e_credencial}}" }, body: '{"chave":"{{CHAVE_2}}","token":"{{TOKEN_DO_APP}}"}', recurrence: { every: 1, unit: "hours" } };
+    const early = await create(app, send);
+    assert.equal([early.status, Object.keys(early.data.error.fields)], [400, ["headers"]], "a send cannot refer to a credential that does not exist");
+
+    assert.equal((await put("TOKEN_DO_APP", "segredo-1")).status, 200);
+    assert.equal((await put("CHAVE_2", "k2")).status, 200);
+    assert.equal((await put("minuscula", "x")).status, 400);
+    assert.equal((await put("SEM_VALOR", "")).status, 400);
+    assert.equal((await put("OUTRA", "x", BIA)).status, 403);
+    const listed = (await call(app, "GET", "/credentials", undefined, BIA)).data.credentials as Json[];
+    assert.equal(listed.map((row) => [row.name, row.updated_by, "value" in row]), [["CHAVE_2", "ana@exemplo.com", false], ["TOKEN_DO_APP", "ana@exemplo.com", false]]);
+
+    assert.equal((await create(app, send)).status, 201);
+    const shown = await get(app, send.id);
+    assert.equal(shown.body, send.body, "the send keeps the name, not the value");
+    await app.runAlarms(send.time * 1000);
+    assert.equal([world.hits[0]!.headers.authorization, world.hits[0]!.headers["x-livre"], world.hits[0]!.body], ["Bearer segredo-1", "{{nao_e_credencial}}", '{"chave":"k2","token":"segredo-1"}']);
+
+    await put("TOKEN_DO_APP", "segredo-2");
+    await app.runAlarms(send.time * 1000 + HOUR);
+    assert.equal(world.hits[1]!.headers.authorization, "Bearer segredo-2", "a replaced value reaches the next delivery");
+
+    assert.equal((await call(app, "DELETE", "/credentials/CHAVE_2")).status, 204);
+    assert.equal((await call(app, "DELETE", "/credentials/CHAVE_2")).status, 404);
+    await app.runAlarms(send.time * 1000 + 2 * HOUR);
+    const last = (await executions(app, send.id)).at(-1)!;
+    assert.equal([world.hits.length, last.status_code, String(last.error).includes("CHAVE_2")], [2, null, true], "without the credential nothing is sent, and the history says why");
+    assert.equal((await call(app, "PATCH", `/sends/${send.id}`, { body: "{{NAO_EXISTE}}" })).data.error.fields.body !== undefined, true);
+    assert(!JSON.stringify([await get(app, send.id), await executions(app, send.id), (await call(app, "GET", "/credentials")).data]).includes("segredo"), "no route returns a value");
+  });
+
   scene("an id may be 128 characters long, and nothing else is an id", async (app) => {
     assert.equal((await create(app, { id: "x".repeat(128) })).status, 201);
     assert.equal((await get(app, "x".repeat(128))).id.length, 128);

@@ -1,5 +1,6 @@
 import type { Deps } from "../deps/index.ts";
 import { authRoutes } from "./auth.ts";
+import { credentialRoutes, openCredentials } from "./credentials.ts";
 import type { Ctx } from "./http.ts";
 import { fail } from "./http.ts";
 import { pageRoutes } from "./pages.ts";
@@ -22,6 +23,7 @@ import { openIndex } from "./store.ts";
  *   store.ts      where a send lives: its own database, and the index for the list
  *   runner.ts     what happens when a send's alarm rings: deliver, retry, repeat
  *   routes.ts     the API (`/sends…`)
+ *   credentials.ts  named secrets a send uses as `{{NAME}}`, and their API
  *   chancela.ts   the only file that talks to Chancela
  *   auth.ts       who is making a request (API token or the panel's cookie)
  *   pages.ts      HTML with security headers; `/` is also the sign-in
@@ -29,10 +31,11 @@ import { openIndex } from "./store.ts";
 export default function main({ server, databases, secrets, http, alarms }: Deps) {
   // Each send has one alarm, named by its id: the next thing it has to do.
   const alarm = alarms.handle("send", (id, time) => wake(ctx, id, time));
-  const ctx: Ctx = { index: openIndex(databases), databases, secrets, http, alarm };
+  const ctx: Ctx = { index: openIndex(databases), credentials: openCredentials(databases), databases, secrets, http, alarm };
 
   authRoutes(server, ctx);
   sendRoutes(server, ctx);
+  credentialRoutes(server, ctx);
   pageRoutes(server, ctx);
-  server.route("*", "/sends/*", () => fail(404, "not_found", "Rota não encontrada."));
+  for (const path of ["/sends/*", "/credentials/*"]) server.route("*", path, () => fail(404, "not_found", "Rota não encontrada."));
 }

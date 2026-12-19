@@ -7,9 +7,10 @@ import type { Secrets } from "../deps/secrets.ts";
  * What every part of the app works with.
  * - index: the one shared database, with the list of sends (never their headers or body);
  * - databases: opens the database of one send (see store.ts);
- * - alarm: the wake-up of each send, by its id.
+ * - alarm: the wake-up of each send, by its id;
+ * - credentials: the named secrets sends refer to as `{{NAME}}` (see credentials.ts).
  */
-export type Ctx = { index: Database; databases: Databases; secrets: Secrets; http: Http; alarm: Alarm };
+export type Ctx = { index: Database; credentials: Database; databases: Databases; secrets: Secrets; http: Http; alarm: Alarm };
 export type Fields = Record<string, string>;
 
 export const APP_NAME = "Moljud Edge Send";
