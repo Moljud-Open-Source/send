@@ -1,0 +1,7 @@
+{
+  "extends": "./redoma/tsconfig.app.json",
+  "include": [
+    "sandbox",
+    "deps"
+  ]
+}

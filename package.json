@@ -1,0 +1,37 @@
+{
+  "name": "redoma",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A TypeScript web server for Cloudflare Workers and Linux, built to be driven by AI coding agents.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "workspaces": [
+    "redoma"
+  ],
+  "scripts": {
+    "rename": "node redoma/cli.js rename",
+    "dev": "node redoma/cli.js dev",
+    "test": "node redoma/cli.js test",
+    "deploy": "node redoma/cli.js deploy",
+    "deploy:check": "node redoma/cli.js deploy:check",
+    "secret": "node redoma/cli.js secret",
+    "restrict": "node redoma/cli.js restrict",
+    "update": "node redoma/cli.js update",
+    "service:install": "node redoma/cli.js service:install",
+    "service:remove": "node redoma/cli.js service:remove",
+    "service:status": "node redoma/cli.js service:status",
+    "watcher:install": "node redoma/cli.js watcher:install",
+    "watcher:remove": "node redoma/cli.js watcher:remove",
+    "postinstall": "node redoma/cli.js build install"
+  },
+  "redoma": {
+    "restrict": false
+  },
+  "allowScripts": {
+    "esbuild": false,
+    "workerd": false
+  }
+}

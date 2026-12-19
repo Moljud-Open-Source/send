@@ -1,0 +1,23 @@
+{
+  "name": "redoma-engine",
+  "version": "0.3.0",
+  "private": true,
+  "description": "The engine of Redoma: runs a sandboxed TypeScript app on Cloudflare Workers and Linux. It lives in the redoma/ folder of every project, and `npm run update` replaces that folder.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "selftest": "node selftest/run.ts"
+  },
+  "dependencies": {
+    "@cloudflare/workers-types": "5.20261113.1",
+    "typescript": "7.0.2",
+    "wrangler": "4.162.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6"
+  }
+}

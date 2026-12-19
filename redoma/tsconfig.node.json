@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.app.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["*.ts", "commands", "tools", "selftest/run.ts", "../deps"]
+}

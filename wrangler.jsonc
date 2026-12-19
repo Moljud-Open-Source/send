@@ -1,0 +1,45 @@
+// Generated from package.json and from what sandbox/ uses. Do not edit by hand:
+// `npm run dev`, `npm run test` and `npm run deploy` keep it current.
+// Commit this file whenever it changes: Cloudflare deploys from it.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "redoma",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DB",
+        "class_name": "Database"
+      }
+    ]
+  },
+  "exports": {
+    "Database": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
+  "main": "redoma/worker/index.ts",
+  "alias": {
+    "redoma:app": "./sandbox/main.ts"
+  },
+  "assets": {
+    "directory": "sandbox/public",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page"
+  },
+  "triggers": {
+    "crons": []
+  },
+  "vars": {
+    "REDOMA_NAME": "redoma"
+  },
+  "keep_vars": true,
+  "observability": {
+    "enabled": true
+  },
+  "previews": {},
+  "build": {
+    "command": "node redoma/cli.js build"
+  }
+}
