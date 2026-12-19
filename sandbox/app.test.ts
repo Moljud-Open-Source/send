@@ -1,0 +1,384 @@
+import type { App, Tests } from "../deps/testing.ts";
+import { canOf } from "./chancela.ts";
+import { checkSpec, publicHttps } from "./validate.ts";
+
+// Nothing here reaches the network. Every test answers the app's outbound calls with
+// two stand-ins: Chancela (who is who) and the destination of the sends. Alarms ring
+// only when a test says so (`app.runAlarms`), at the time the test chooses.
+// All addresses, keys and tokens are made up.
+
+const CHANCELA = "https://chancela.exemplo.com";
+const KEY = "chk_madeupmadeupmadeupmadeupmadeupmadeupmade";
+const secrets = { CHANCELA_URL: `${CHANCELA}/`, CHANCELA_API_KEY: KEY };
+const ANA = "cht_ana0000000000000000000000000000"; // administrador
+const BIA = "cht_bia0000000000000000000000000000"; // funcionario, readAll
+const CAIO = "cht_caio000000000000000000000000000"; // funcionario, editAll (a service account)
+const DAVI = "cht_davi000000000000000000000000000"; // funcionario, no flag
+const COOKIE = "session-token-for-ana-0000000";
+const USERS: Record<string, { email: string; props: Json }> = {
+  [ANA]: { email: "ana@exemplo.com", props: { role: "administrador" } },
+  [BIA]: { email: "bia@exemplo.com", props: { role: "funcionario", "edge-send.readAll": true } },
+  [CAIO]: { email: "servico@exemplo.com", props: { role: "funcionario", "edge-send.editAll": true } },
+  [DAVI]: { email: "davi@exemplo.com", props: { role: "funcionario" } },
+};
+const DEST = "https://app-de-envio.com.br/send/";
+const HOOK = "https://app-de-envio.com.br/falhas/";
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+type Json = Record<string, any>;
+type Hit = { url: string; method: string; headers: Record<string, string>; body: string };
+type World = { hits: Hit[]; hooks: Json[]; answers: number[]; chancelaCalls: number };
+
+const newWorld = (): World => ({ hits: [], hooks: [], answers: [], chancelaCalls: 0 });
+
+/** Answers every outbound call of the app. The destination answers 200 unless `answers` says otherwise, one entry per request. */
+function outside(world: World) {
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const body = request.method === "GET" ? "" : await request.text();
+    if (url.origin === CHANCELA) {
+      world.chancelaCalls++;
+      if (request.headers.get("Authorization") !== `Bearer ${KEY}`) return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+      const token = (JSON.parse(body) as Json).token as string | null;
+      if (url.pathname === "/api/v1/tokens/resolve") {
+        const user = USERS[token ?? ""];
+        return Response.json(user ? { valid: true, ...user } : { valid: false });
+      }
+      if (url.pathname === "/api/v1/sessions/resolve") {
+        const login = `${CHANCELA}/auth/app/start?app=app_send`;
+        return Response.json(token === COOKIE ? { valid: true, ...USERS[ANA], next: null } : { valid: false, next: login, login_url: login });
+      }
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    }
+    if (request.url === HOOK) {
+      world.hooks.push(JSON.parse(body) as Json);
+      return new Response(null, { status: 204 });
+    }
+    world.hits.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
+    const answer = world.answers.shift() ?? 200;
+    return new Response(`answer ${answer}`, { status: answer });
+  };
+}
+
+export default function ({ test, assert }: Tests) {
+  /** A test with the two stand-ins. */
+  const scene = (name: string, run: (app: App, world: World) => Promise<void>) => {
+    const world = newWorld();
+    test(name, { secrets, http: outside(world) }, (app) => run(app, world));
+  };
+  const call = async (app: App, method: string, path: string, body?: unknown, token: string | null = ANA) => {
+    const response = await app.fetch(path, {
+      method,
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, data: (response.status === 204 ? null : await response.json().catch(() => null)) as Json };
+  };
+  const create = (app: App, send: Json, token = ANA) => call(app, "POST", "/sends", { url: DEST, ...send }, token);
+  const get = async (app: App, id: string) => (await call(app, "GET", `/sends/${id}`)).data;
+  const executions = async (app: App, id: string) => ((await call(app, "GET", `/sends/${id}/executions`)).data.executions as Json[]).reverse();
+  const ids = (list: Json) => (list.sends as Json[]).map((send) => send.id);
+  /** A whole second a little ahead of the clock, as the API's Unix time. */
+  const soon = (ms = HOUR) => Math.floor((Date.now() + ms) / 1000);
+
+  test("the contract: defaults, limits and which addresses a send may call", () => {
+    const ok = checkSpec({ url: DEST });
+    assert("spec" in ok);
+    if ("spec" in ok) {
+      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null });
+    }
+    for (const url of ["http://exemplo.com/", "https://localhost/", "https://127.0.0.1/", "https://10.0.0.8/x", "https://192.168.1.1/", "https://172.20.0.1/", "https://169.254.169.254/latest", "https://[::1]/", "https://[fd00::1]/", "https://intranet/", "https://api.internal/", "https://user:pass@exemplo.com/", "ftp://exemplo.com", "exemplo.com", "https://0x7f.1/"]) {
+      assert.equal(publicHttps(url), null, `refuses ${url}`);
+    }
+    assert.equal(publicHttps("https://8.8.8.8/x"), "https://8.8.8.8/x");
+    assert.equal(publicHttps("https://[2606:4700::1111]/"), "https://[2606:4700::1111]/");
+
+    const bad = checkSpec({
+      url: "https://localhost/", method: "TRACE", headers: { "X-Edge-Send-Id": "x", "bad name": "y" }, body: "x".repeat(64 * 1024 + 1), time: 1798761600000,
+      recurrence: { every: 0, unit: "months" }, timeout: 0, retry: { max_trys: 0, delay: 0, backoff: "linear" }, on_failure_url: "http://x.com", extra: 1,
+    });
+    assert.equal("fields" in bad ? Object.keys(bad.fields).sort() : [], ["body", "extra", "headers", "method", "on_failure_url", "recurrence.every", "recurrence.unit", "retry.backoff", "retry.delay", "retry.max_trys", "time", "timeout", "url"]);
+    assert("fields" in checkSpec({ url: DEST, method: "GET", body: "x" }), "a GET takes no body");
+  });
+
+  test("permissions come from the role and the two flags", () => {
+    assert.equal(canOf({ role: "administrador" }), { edit: true });
+    assert.equal(canOf({ role: "funcionario", "edge-send.editAll": true }), { edit: true });
+    assert.equal(canOf({ role: "visitante", "edge-send.readAll": true }), { edit: false });
+    assert.equal(canOf({ role: "funcionario", "edge-send.readAll": "true" }), null);
+    assert.equal(canOf({ "edge-send.editAll": true }), null);
+  });
+
+  scene("every route asks Chancela who is calling", async (app, world) => {
+    assert.equal((await call(app, "GET", "/sends", undefined, null)).status, 401);
+    assert.equal((await call(app, "GET", "/sends", undefined, "cht_unknown0000000000000000000000")).status, 401);
+    assert.equal((await call(app, "GET", "/sends", undefined, "not-a-token")).status, 401);
+    assert.equal((await call(app, "GET", "/sends", undefined, DAVI)).data.error.code, "no_access");
+    assert.equal((await call(app, "GET", "/sends", undefined, BIA)).status, 200);
+    assert.equal((await create(app, { id: "a" }, BIA)).data.error.code, "forbidden");
+    for (const [method, path] of [["PATCH", "/sends/a"], ["DELETE", "/sends/a"], ["POST", "/sends/a/pause"], ["POST", "/sends/a/resume"]]) {
+      assert.equal((await call(app, method!, path!, method === "PATCH" ? {} : undefined, BIA)).status, 403, `${method} ${path} needs edit`);
+    }
+    const made = await create(app, { id: "a" }, CAIO);
+    assert.equal([made.status, made.data.created_by], [201, "servico@exemplo.com"]);
+    assert.equal((await call(app, "GET", "/me", undefined, BIA)).data, { email: "bia@exemplo.com", role: "funcionario", username: "bia", can: { edit: false } });
+
+    // The panel: the cookie from Chancela's sign-in opens the same routes, but a change must come from the app's own page.
+    const cookie = { Cookie: `chancela_app_session=${COOKIE}` };
+    assert.equal((await app.fetch("/sends", { headers: cookie })).status, 200);
+    assert.equal((await app.fetch("/sends/a/pause", { method: "POST", headers: { ...cookie, Origin: "https://evil.example" } })).status, 403);
+    assert.equal((await app.fetch("/sends/a/pause", { method: "POST", headers: cookie })).status, 200);
+    assert(world.chancelaCalls >= 10, "no answer from Chancela is reused");
+  });
+
+  test("without the secrets the API says it is not configured", async (app) => {
+    const response = await app.fetch("/sends", { headers: { Authorization: `Bearer ${ANA}` } });
+    assert.equal([response.status, ((await response.json()) as Json).error.code], [503, "chancela_not_configured"]);
+    const page = await app.fetch("/");
+    assert.equal(page.status, 503);
+    assert((await page.text()).includes("CHANCELA_API_KEY"));
+  });
+
+  scene("the front page signs in through Chancela and then serves the panel", async (app) => {
+    const anonymous = await app.fetch("/");
+    assert.equal(anonymous.status, 302);
+    assert((anonymous.headers.get("Location") ?? "").startsWith(`${CHANCELA}/auth/app/start`));
+    const panel = await app.fetch("/", { headers: { Cookie: `chancela_app_session=${COOKIE}` } });
+    assert.equal(panel.status, 200);
+    assert((await panel.text()).includes("/assets/app.js"));
+    assert((panel.headers.get("Content-Security-Policy") ?? "").includes("default-src 'self'"));
+  });
+
+  scene("a send is registered once, delivered at its time and kept as history", async (app, world) => {
+    const send = { id: "mensagem-caso-3", headers: { Authorization: "Bearer segredo-do-destino" }, body: '{"mensagem":"o seu processo teve um novo andamento"}', time: soon() };
+    const made = await create(app, send);
+    assert.equal(made.status, 201);
+    assert.equal([made.data.status, made.data.next_run, made.data.method, made.data.headers], ["agendado", send.time, "POST", { Authorization: "********" }]);
+    const again = await create(app, send);
+    assert.equal([again.status, again.data.error.code], [409, "conflict"]);
+
+    await app.runAlarms(send.time * 1000 - 1);
+    assert.equal(world.hits.length, 0, "nothing is sent before its time");
+    await app.runAlarms(send.time * 1000);
+    assert.equal(world.hits.length, 1);
+    const [hit] = world.hits;
+    assert.equal([hit!.url, hit!.method, hit!.body, hit!.headers.authorization], [DEST, "POST", send.body, "Bearer segredo-do-destino"]);
+    assert.equal([hit!.headers["x-edge-send-id"], hit!.headers["x-edge-send-run"], hit!.headers["x-edge-send-attempt"]], [send.id, "0", "1"]);
+
+    const after = await get(app, send.id);
+    assert.equal([after.status, after.next_run, after.last_status_code, after.finished_at], ["concluido", null, 200, send.time]);
+    assert(!JSON.stringify(after).includes("segredo-do-destino"), "a header's value never comes back");
+    const [row] = await executions(app, send.id);
+    assert.equal(
+      { ...row, duration_ms: 0 },
+      { send_id: send.id, run: 0, attempt: 1, scheduled_at: send.time, started_at: send.time, duration_ms: 0, status_code: 200, error: null, response_body: "answer 200" },
+    );
+    const [listed] = (await call(app, "GET", "/sends")).data.sends as Json[];
+    assert.equal([listed!.id, listed!.status, listed!.last_status_code, listed!.recurrence, "headers" in listed!], [send.id, "concluido", 200, null, false]);
+
+    await app.runAlarms(send.time * 1000 + 365 * DAY);
+    assert.equal(world.hits.length, 1, "a finished send is never sent again");
+  });
+
+  scene("a send without a time goes out right away", async (app, world) => {
+    await create(app, { id: "agora", method: "GET" });
+    await app.runAlarms(Date.now() + 1000);
+    assert.equal([world.hits.length, world.hits[0]!.method], [1, "GET"]);
+  });
+
+  scene("a failure is tried again, waiting twice as long each time when the backoff is exponential", async (app, world) => {
+    world.answers = [500, 404, 200];
+    const time = soon();
+    await create(app, { id: "teimoso", time, retry: { max_trys: 3, delay: 30, backoff: "exponential" }, on_failure_url: HOOK });
+    await app.runAlarms(time * 1000);
+    let send = await get(app, "teimoso");
+    assert.equal([send.status, send.attempt, send.last_status_code], ["agendado", 1, 500]);
+    assert(send.next_run >= time + 30 && send.next_run <= time + 32, "30 seconds after the first failure");
+    await app.runAlarms(send.next_run * 1000 + 999);
+    const second = (await get(app, "teimoso")).next_run as number;
+    assert(second >= send.next_run + 60 && second <= send.next_run + 63, "then 60 seconds");
+    await app.runAlarms(second * 1000 + 999);
+    send = await get(app, "teimoso");
+    assert.equal([send.status, send.last_status_code], ["concluido", 200]);
+    assert.equal(world.hits.map((hit) => hit.headers["x-edge-send-attempt"]), ["1", "2", "3"]);
+    const history = await executions(app, "teimoso");
+    assert.equal(history.map((row) => [row.attempt, row.status_code, row.error]), [[1, 500, null], [2, 404, null], [3, 200, null]]);
+    assert.equal(world.hooks, [], "the failure address is not called when a retry succeeds");
+  });
+
+  scene("when the attempts run out the send fails and the failure address is told once", async (app, world) => {
+    world.answers = [503, 302];
+    const time = soon();
+    await create(app, { id: "falha", time, retry: { max_trys: 2, delay: 10 }, on_failure_url: HOOK });
+    await app.runAlarms(time * 1000 + DAY);
+    const send = await get(app, "falha");
+    assert.equal([send.status, send.last_status_code, world.hits.length], ["falho", 302, 2], "a redirect is a failure too");
+    assert.equal(world.hooks.length, 1);
+    assert.equal([world.hooks[0]!.id, world.hooks[0]!.attempts, world.hooks[0]!.last_status_code, world.hooks[0]!.failed_at], ["falha", 2, 302, send.finished_at]);
+  });
+
+  scene("a recurring send repeats on its grid until it has made its runs", async (app, world) => {
+    const time = soon();
+    const made = await create(app, { id: "a-cada-2h", time, recurrence: { every: 2, unit: "hours", max_runs: 3 } });
+    assert.equal(made.data.recurrence, { every: 2, unit: "hours", end_time: null, max_runs: 3 });
+    await app.runAlarms(time * 1000);
+    let send = await get(app, "a-cada-2h");
+    assert.equal([send.status, send.run, send.next_run, send.runs_done], ["agendado", 1, time + 7200, 1]);
+    await app.runAlarms(time * 1000 + 2 * HOUR - 1);
+    assert.equal(world.hits.length, 1);
+    await app.runAlarms(time * 1000 + 100 * HOUR);
+    send = await get(app, "a-cada-2h");
+    assert.equal([send.status, send.runs_done, send.finished_at >= time + 14400], ["concluido", 3, true]);
+    assert.equal(world.hits.map((hit) => hit.headers["x-edge-send-run"]), ["0", "1", "2"]);
+    assert.equal((await executions(app, "a-cada-2h")).map((row) => row.scheduled_at), [time, time + 7200, time + 14400]);
+  });
+
+  scene("a recurring send stops at its end time", async (app, world) => {
+    const time = soon();
+    await create(app, { id: "ate", time, recurrence: { every: 1, unit: "days", end_time: time + 2 * 86400 + 5 } });
+    await app.runAlarms(time * 1000 + 30 * DAY);
+    assert.equal([world.hits.length, (await get(app, "ate")).status], [3, "concluido"]);
+    const late = await create(app, { id: "tarde", time: soon(-10 * DAY), recurrence: { every: 1, unit: "days", end_time: soon(-DAY) } });
+    assert.equal([late.status, Object.keys(late.data.error.fields)], [400, ["recurrence.end_time"]]);
+  });
+
+  scene("a failed run of a recurring send does not stop it, and a retry never runs over the next run", async (app, world) => {
+    world.answers = [500, 500, 200];
+    const time = soon();
+    await create(app, { id: "minuto", time, recurrence: { every: 1, unit: "minutes" }, retry: { max_trys: 5, delay: 45 }, on_failure_url: HOOK });
+    await app.runAlarms(time * 1000 + 50_000); // run 0 fails at :00 and again at :45; the next retry would be at 1:30, after run 1
+    let send = await get(app, "minuto");
+    assert.equal([send.status, send.run, send.next_run, world.hooks.length], ["agendado", 1, time + 60, 1]);
+    assert.equal(world.hooks[0]!.attempts, 2);
+    await app.runAlarms(time * 1000 + 60_000);
+    send = await get(app, "minuto");
+    assert.equal([send.run, send.last_status_code], [2, 200]);
+    assert.equal((await executions(app, "minuto")).map((row) => [row.run, row.attempt, row.status_code]), [[0, 1, 500], [0, 2, 500], [1, 1, 200]]);
+  });
+
+  scene("pausing stops the alarm, and resuming picks the next time on the grid without making up for the pause", async (app, world) => {
+    const time = soon(-90 * MIN - 5000); // registered late: the grid started an hour and a half ago
+    const made = await create(app, { id: "pausa", time, recurrence: { every: 1, unit: "hours" } });
+    assert.equal([made.data.run, made.data.next_run], [2, time + 7200], "past runs are skipped");
+    const paused = (await call(app, "POST", "/sends/pausa/pause")).data;
+    assert.equal([paused.status, paused.next_run], ["pausado", null]);
+    await app.runAlarms(Date.now() + 10 * DAY);
+    assert.equal(world.hits.length, 0);
+    assert.equal((await call(app, "POST", "/sends/pausa/pause")).status, 200, "pausing twice is the same as once");
+
+    const resumed = (await call(app, "POST", "/sends/pausa/resume")).data;
+    assert.equal([resumed.status, resumed.run, resumed.next_run], ["agendado", 2, time + 7200]);
+    assert.equal((await call(app, "POST", "/sends/pausa/resume")).data.error.code, "invalid_state");
+    await app.runAlarms((time + 7200) * 1000);
+    assert.equal(world.hits.map((hit) => hit.headers["x-edge-send-run"]), ["2"]);
+
+    // A paused send that does not repeat goes out when resumed, if its time has passed.
+    await create(app, { id: "unico", time: soon(MIN) });
+    await call(app, "POST", "/sends/unico/pause");
+    await app.runAlarms(Date.now() + HOUR);
+    assert.equal(world.hits.length, 1);
+    assert.equal((await call(app, "POST", "/sends/unico/resume")).data.status, "agendado");
+    await app.runAlarms(Date.now() + HOUR);
+    assert.equal((await get(app, "unico")).status, "concluido");
+  });
+
+  scene("editing changes the request and its schedule, only while it waits", async (app, world) => {
+    const time = soon();
+    await create(app, { id: "edita", time, headers: { Authorization: "Bearer um", "X-Tenant": "a" }, body: "antes" });
+    const other = "https://outro-destino.com.br/hook";
+    const later = time + 3600;
+    const patched = await call(app, "PATCH", "/sends/edita", { url: other, body: "depois", time: later, headers: { Authorization: "********", "X-Novo": "b" } });
+    assert.equal([patched.status, patched.data.url, patched.data.next_run, Object.keys(patched.data.headers)], [200, other, later, ["Authorization", "X-Novo"]]);
+    assert.equal((await call(app, "PATCH", "/sends/edita", { headers: { "X-Outro": "********" } })).status, 400, "a mask needs a stored value behind it");
+    assert.equal((await call(app, "PATCH", "/sends/edita", { timeout: 9999 })).data.error.fields.timeout !== undefined, true);
+    assert.equal((await call(app, "PATCH", "/sends/edita", { id: "outro" })).status, 400);
+    assert.equal(ids((await call(app, "GET", "/sends?q=outro-destino")).data), ["edita"], "the search follows the new address");
+
+    await app.runAlarms(time * 1000 + 10);
+    assert.equal(world.hits.length, 0, "the old time no longer counts");
+    await app.runAlarms(later * 1000);
+    const [hit] = world.hits;
+    assert.equal([hit!.url, hit!.body, hit!.headers.authorization, hit!.headers["x-novo"], hit!.headers["x-tenant"]], [other, "depois", "Bearer um", "b", undefined]);
+    assert.equal((await call(app, "PATCH", "/sends/edita", { body: "tarde demais" })).data.error.code, "invalid_state");
+    assert.equal((await call(app, "PATCH", "/sends/nao-existe", {})).status, 404);
+  });
+
+  scene("deleting removes the send, its alarm and its history", async (app, world) => {
+    const time = soon();
+    await create(app, { id: "some", time, recurrence: { every: 1, unit: "hours" } });
+    await app.runAlarms(time * 1000);
+    assert.equal((await call(app, "DELETE", "/sends/some")).status, 204);
+    assert.equal((await call(app, "GET", "/sends/some")).status, 404);
+    assert.equal((await call(app, "GET", "/sends/some/executions")).status, 404);
+    assert.equal((await call(app, "DELETE", "/sends/some")).status, 404);
+    assert.equal((await call(app, "GET", "/sends")).data.sends, []);
+    await app.runAlarms(time * 1000 + 10 * DAY);
+    assert.equal(world.hits.length, 1);
+    assert.equal((await create(app, { id: "some" })).status, 201, "the id is free again");
+    assert.equal(await executions(app, "some"), [], "and starts with no history");
+  });
+
+  scene("a finished send deletes itself 30 days later; one that is waiting never does", async (app) => {
+    const time = soon();
+    await create(app, { id: "feito", time });
+    await create(app, { id: "parado", time });
+    await call(app, "POST", "/sends/parado/pause");
+    await app.runAlarms(time * 1000);
+    await app.runAlarms(time * 1000 + 30 * DAY - 1000);
+    assert.equal((await get(app, "feito")).status, "concluido");
+    await app.runAlarms(time * 1000 + 30 * DAY + 5000);
+    assert.equal((await call(app, "GET", "/sends/feito")).status, 404);
+    assert.equal(ids((await call(app, "GET", "/sends")).data), ["parado"]);
+  });
+
+  scene("the list searches by a piece of the id or the address, filters, and pages without counting", async (app) => {
+    const time = soon();
+    await create(app, { id: "cobranca-1", url: "https://app-de-envio.com.br/a", time });
+    await create(app, { id: "cobranca-2", url: "https://faturas.exemplo.com/b", time, recurrence: { every: 1, unit: "weeks" } });
+    await create(app, { id: "aviso_3", url: "https://faturas.exemplo.com/c", time });
+    await create(app, { id: "ab", url: "https://outro.exemplo.org/d", time });
+    await call(app, "POST", "/sends/aviso_3/pause");
+    const list = async (query: string) => ids((await call(app, "GET", `/sends?${query}`)).data);
+
+    assert.equal(await list(""), ["ab", "aviso_3", "cobranca-2", "cobranca-1"], "newest first");
+    assert.equal(await list("q=envio"), ["cobranca-1"]);
+    assert.equal(await list("q=FATURAS"), ["aviso_3", "cobranca-2"]);
+    assert.equal(await list("q=branca-"), ["cobranca-2", "cobranca-1"]);
+    assert.equal(await list("q=ab"), ["ab"], "two letters: ids that start with them");
+    assert.equal(await list("q=a"), ["ab", "aviso_3"]);
+    assert.equal(await list(`q=${encodeURIComponent('"x" OR id:*')}`), [], "the search text is never read as a query");
+    assert.equal(await list("status=pausado"), ["aviso_3"]);
+    assert.equal(await list("recurring=true"), ["cobranca-2"]);
+    assert.equal(await list("recurring=false&status=agendado&q=exemplo"), ["ab"]);
+    assert.equal((await call(app, "GET", "/sends?status=x")).status, 400);
+    assert.equal((await call(app, "GET", "/sends?limit=0")).status, 400);
+    assert.equal((await call(app, "GET", "/sends?cursor=x")).status, 400);
+
+    const first = (await call(app, "GET", "/sends?limit=3")).data;
+    assert.equal([ids(first), typeof first.next_cursor], [["ab", "aviso_3", "cobranca-2"], "string"]);
+    const second = (await call(app, "GET", `/sends?limit=3&cursor=${first.next_cursor}`)).data;
+    assert.equal([ids(second), second.next_cursor], [["cobranca-1"], null]);
+  });
+
+  scene("the history pages from the newest attempt back", async (app, world) => {
+    world.answers = [500, 500, 500, 500];
+    const time = soon();
+    await create(app, { id: "longo", time, retry: { max_trys: 5, delay: 1 } });
+    await app.runAlarms(time * 1000 + HOUR);
+    const first = (await call(app, "GET", "/sends/longo/executions?limit=2")).data;
+    assert.equal((first.executions as Json[]).map((row) => row.attempt), [5, 4]);
+    const second = (await call(app, "GET", `/sends/longo/executions?limit=2&cursor=${first.next_cursor}`)).data;
+    assert.equal((second.executions as Json[]).map((row) => row.attempt), [3, 2]);
+    const third = (await call(app, "GET", `/sends/longo/executions?limit=2&cursor=${second.next_cursor}`)).data;
+    assert.equal([(third.executions as Json[]).map((row) => row.attempt), third.next_cursor], [[1], null]);
+  });
+
+  scene("an id may be 128 characters long, and nothing else is an id", async (app) => {
+    assert.equal((await create(app, { id: "x".repeat(128) })).status, 201);
+    assert.equal((await get(app, "x".repeat(128))).id.length, 128);
+    for (const id of ["x".repeat(129), "Maiusculo", "com espaco", "", 7]) assert.equal((await create(app, { id })).status, 400, `refuses ${JSON.stringify(id)}`);
+    assert.equal((await call(app, "POST", "/sends", "texto")).status, 400);
+  });
+}

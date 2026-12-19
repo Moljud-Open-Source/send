@@ -1,4 +1,4 @@
-# Redoma
+# edge-send
 
 This project is built with Redoma. Its rules for agents are in `redoma/AGENTS.md`: read and follow them before doing anything.
 

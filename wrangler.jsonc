@@ -3,18 +3,26 @@
 // Commit this file whenever it changes: Cloudflare deploys from it.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "redoma",
+  "name": "edge-send",
   "compatibility_date": "2026-11-01",
   "durable_objects": {
     "bindings": [
       {
         "name": "DB",
         "class_name": "Database"
+      },
+      {
+        "name": "ALARMS",
+        "class_name": "Alarm"
       }
     ]
   },
   "exports": {
     "Database": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "Alarm": {
       "type": "durable-object",
       "storage": "sqlite"
     }
@@ -32,7 +40,7 @@
     "crons": []
   },
   "vars": {
-    "REDOMA_NAME": "redoma"
+    "REDOMA_NAME": "edge-send"
   },
   "keep_vars": true,
   "observability": {

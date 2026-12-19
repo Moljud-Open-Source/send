@@ -1,0 +1,197 @@
+import type { Database, Databases } from "../deps/databases.ts";
+import type { Ctx } from "./http.ts";
+import { seconds } from "./http.ts";
+import { sha256 } from "./ids.ts";
+import { MASK, type Spec } from "./validate.ts";
+
+// Where a send lives.
+//
+// - Its own database, one per send: the source of truth. It holds the whole
+//   send (headers and body included), its state and its history. Nothing in
+//   it is shared, so a million sends are a million small databases.
+// - The index, one database for all: one row per send with what the list
+//   shows and filters by. It never holds headers or body. `sends_search` is
+//   the search by a piece of the id or of the address.
+//
+// The send's own database is written first. If the index cannot be written,
+// the send is marked `stale` and the index is brought up to date the next
+// time the send wakes.
+
+export type Status = "agendado" | "executando" | "concluido" | "falho" | "pausado";
+export const STATUSES: Status[] = ["agendado", "executando", "concluido", "falho", "pausado"];
+/** A send in one of these is over: it is deleted 30 days after it finished. */
+export const FINAL: Status[] = ["concluido", "falho"];
+
+/** History and finished sends are kept for 30 days. */
+export const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Everything about one send. Times here are milliseconds. */
+export type State = {
+  id: string;
+  spec: Spec;
+  /** The time of run 0. Run N happens at `anchor + N × interval`. */
+  anchor: number;
+  status: Status;
+  /** The run being waited for or executed, counted from 0. */
+  run: number;
+  /** Attempts already made in this run. */
+  attempt: number;
+  /** Runs that ended, whatever the result. Compared with `recurrence.max_runs`. */
+  runs_done: number;
+  /** When it wakes next to deliver, or null when nothing is scheduled. */
+  next_run: number | null;
+  created_by: string;
+  created_at: number;
+  finished_at: number | null;
+  last_status_code: number | null;
+  /** Grows with every change made through the API, so a delivery in flight notices it. */
+  rev: number;
+  /** The index does not yet show this state. */
+  stale: boolean;
+};
+
+export type Execution = {
+  run: number;
+  attempt: number;
+  scheduled_at: number;
+  started_at: number;
+  duration_ms: number;
+  status_code: number | null;
+  error: string | null;
+  response_body: string | null;
+};
+
+const INDEX_MIGRATIONS = [
+  `CREATE TABLE sends (
+    n INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL,
+    method TEXT NOT NULL,
+    status TEXT NOT NULL,
+    next_run INTEGER,
+    recurring INTEGER NOT NULL,
+    every INTEGER,
+    unit TEXT,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    last_status_code INTEGER
+  )`,
+  "CREATE INDEX sends_created ON sends (created_at, id)",
+  "CREATE INDEX sends_status ON sends (status, created_at, id)",
+  "CREATE INDEX sends_recurring ON sends (recurring, created_at, id)",
+  // Three-letter pieces of the id and the address: finds "envio" inside "app-de-envio.com.br" without reading every row.
+  "CREATE VIRTUAL TABLE sends_search USING fts5 (id, url, tokenize = 'trigram')",
+  "CREATE TRIGGER sends_search_insert AFTER INSERT ON sends BEGIN INSERT INTO sends_search (rowid, id, url) VALUES (new.n, new.id, new.url); END",
+  "CREATE TRIGGER sends_search_delete AFTER DELETE ON sends BEGIN DELETE FROM sends_search WHERE rowid = old.n; END",
+  "CREATE TRIGGER sends_search_update AFTER UPDATE OF url ON sends BEGIN UPDATE sends_search SET url = new.url WHERE rowid = new.n; END",
+];
+
+const SEND_MIGRATIONS = [
+  "CREATE TABLE send (one INTEGER PRIMARY KEY CHECK (one = 1), data TEXT NOT NULL)",
+  `CREATE TABLE executions (
+    seq INTEGER PRIMARY KEY,
+    run INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    status_code INTEGER,
+    error TEXT,
+    response_body TEXT
+  )`,
+  "CREATE INDEX executions_started ON executions (started_at)",
+];
+
+export function openIndex(databases: Databases): Database {
+  return databases.open("index", INDEX_MIGRATIONS);
+}
+
+/** The database of one send. Its name is a hash because an id may be longer than a database name. */
+export async function sendDb(ctx: Ctx, id: string): Promise<Database> {
+  return ctx.databases.open(`send-${await sha256(id)}`, SEND_MIGRATIONS);
+}
+
+export async function loadState(db: Database): Promise<State | null> {
+  const [row] = await db.query<{ data: string }>("SELECT data FROM send WHERE one = 1");
+  return row ? (JSON.parse(row.data) as State) : null;
+}
+
+/** The index row of a state, in the order of the columns after `id`. */
+const indexValues = (state: State) =>
+  [
+    state.spec.url, state.spec.method, state.status, state.next_run, state.spec.recurrence !== null,
+    state.spec.recurrence?.every ?? null, state.spec.recurrence?.unit ?? null, state.finished_at, state.last_status_code,
+  ] as const;
+
+/** Adds the send to the index. False when the id is already there. */
+export async function insertIndex(ctx: Ctx, state: State): Promise<boolean> {
+  const rows = await ctx.index.query(
+    `INSERT OR IGNORE INTO sends (id, url, method, status, next_run, recurring, every, unit, finished_at, last_status_code, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    state.id, ...indexValues(state), state.created_by, state.created_at,
+  );
+  return rows.length > 0;
+}
+
+/** Saves the state in the send's own database, then shows it in the index. An index that fails is caught up later. */
+export async function save(ctx: Ctx, db: Database, state: State): Promise<void> {
+  const write = () => db.query("INSERT OR REPLACE INTO send (one, data) VALUES (1, ?)", JSON.stringify(state));
+  await write();
+  try {
+    await ctx.index.query(
+      "UPDATE sends SET url = ?, method = ?, status = ?, next_run = ?, recurring = ?, every = ?, unit = ?, finished_at = ?, last_status_code = ? WHERE id = ?",
+      ...indexValues(state), state.id,
+    );
+    if (!state.stale) return;
+    state.stale = false;
+  } catch (error) {
+    console.error(`Could not update the index for "${state.id}":`, error);
+    if (state.stale) return;
+    state.stale = true;
+  }
+  await write();
+}
+
+/** Records one attempt and drops the ones older than 30 days. */
+export async function record(db: Database, execution: Execution): Promise<void> {
+  await db.batch([
+    [
+      "INSERT INTO executions (run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      execution.run, execution.attempt, execution.scheduled_at, execution.started_at, execution.duration_ms,
+      execution.status_code, execution.error, execution.response_body,
+    ],
+    ["DELETE FROM executions WHERE started_at < ?", execution.started_at - RETENTION_MS],
+  ]);
+}
+
+/** Erases a send everywhere. The index goes first: if it fails, the send is still whole. */
+export async function erase(ctx: Ctx, db: Database, id: string): Promise<void> {
+  await ctx.index.query("DELETE FROM sends WHERE id = ?", id);
+  await db.destroy();
+}
+
+/** A send as the API shows it. Header values are never shown. */
+export function view(state: State) {
+  return {
+    id: state.id,
+    url: state.spec.url,
+    method: state.spec.method,
+    headers: Object.fromEntries(Object.keys(state.spec.headers).map((name) => [name, MASK])),
+    body: state.spec.body,
+    time: seconds(state.anchor),
+    recurrence: state.spec.recurrence,
+    timeout: state.spec.timeout,
+    retry: state.spec.retry,
+    on_failure_url: state.spec.on_failure_url,
+    status: state.status,
+    next_run: seconds(state.next_run),
+    run: state.run,
+    attempt: state.attempt,
+    runs_done: state.runs_done,
+    created_by: state.created_by,
+    created_at: seconds(state.created_at),
+    finished_at: seconds(state.finished_at),
+    last_status_code: state.last_status_code,
+  };
+}

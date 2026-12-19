@@ -1,0 +1,187 @@
+import type { Fields } from "./http.ts";
+
+// The contract of a send: what `POST /sends` and `PATCH /sends/:id` accept.
+// The form in the panel shows the messages written here, under each field.
+
+export type Unit = "minutes" | "hours" | "days" | "weeks";
+export type Recurrence = { every: number; unit: Unit; end_time: number | null; max_runs: number | null };
+export type Retry = { max_trys: number; delay: number; backoff: "fixed" | "exponential" };
+
+/** A send as registered. Times are Unix seconds, as in the API. */
+export type Spec = {
+  url: string;
+  method: Method;
+  headers: Record<string, string>;
+  body: string | null;
+  /** When the first run happens. Null: as soon as it was registered. */
+  time: number | null;
+  recurrence: Recurrence | null;
+  timeout: number;
+  retry: Retry;
+  on_failure_url: string | null;
+};
+
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+export type Method = (typeof METHODS)[number];
+export const UNITS: Unit[] = ["minutes", "hours", "days", "weeks"];
+
+export const ID = /^[a-z0-9_-]{1,128}$/;
+export const MAX_BODY = 64 * 1024;
+export const MAX_TIMEOUT = 300;
+export const MAX_TRYS = 20;
+const MAX_DELAY = 24 * 60 * 60;
+const MAX_HEADERS = 50;
+const MAX_HEADERS_BYTES = 16 * 1024;
+const MAX_TIME = 4_102_444_800; // the year 2100: anything later is a mistake (milliseconds, probably)
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
+/** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
+const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
+const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url"];
+
+/** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
+export const MASK = "********";
+
+const bytes = (text: string): number => new TextEncoder().encode(text).length;
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const whole = (value: unknown, min: number, max: number): value is number => typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+
+/**
+ * The address, tidied up, if it is `https://` on a public host. Otherwise null.
+ * Refused: other schemes, a user or password in the address, `localhost`, names
+ * that only exist inside a network, and private, loopback or link-local IPs.
+ */
+export function publicHttps(text: unknown): string | null {
+  if (typeof text !== "string" || text.length > 2048 || !URL.canParse(text)) return null;
+  const url = new URL(text);
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "") return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (host.startsWith("[")) return /^\[[23]/.test(host) ? url.href : null; // IPv6: only global addresses (2000::/3)
+  const ip = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  if (ip) {
+    const [a, b] = [Number(ip[1]), Number(ip[2])];
+    const closed =
+      a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19));
+    return closed ? null : url.href;
+  }
+  if (!host.includes(".") || /(^|\.)(localhost|local|internal|lan|home\.arpa)$/.test(host)) return null;
+  return url.href;
+}
+
+const BAD_URL = "Use um endereço https:// público (sem usuário e senha, e nada de localhost ou IP de rede interna).";
+
+function checkHeaders(value: unknown, fields: Fields): Record<string, string> {
+  if (value === undefined || value === null) return {};
+  if (!isObject(value)) {
+    fields.headers = "Deve ser um objeto de texto para texto, como {\"Authorization\": \"Bearer …\"}.";
+    return {};
+  }
+  const headers: Record<string, string> = {};
+  const seen = new Set<string>();
+  let size = 0;
+  for (const [name, text] of Object.entries(value)) {
+    if (!HEADER_NAME.test(name)) fields.headers = `"${name.slice(0, 40)}" não é um nome de header válido.`;
+    else if (RESERVED.test(name)) fields.headers = `O header "${name}" é definido pelo Edge Send e não pode ser cadastrado.`;
+    else if (seen.has(name.toLowerCase())) fields.headers = `O header "${name}" aparece mais de uma vez.`;
+    else if (typeof text !== "string" || /[\r\n\0]/.test(text)) fields.headers = `O valor do header "${name}" deve ser um texto de uma linha.`;
+    else {
+      headers[name] = text;
+      size += bytes(name) + bytes(text);
+    }
+    seen.add(name.toLowerCase());
+  }
+  if (Object.keys(value).length > MAX_HEADERS) fields.headers = `No máximo ${MAX_HEADERS} headers.`;
+  else if (size > MAX_HEADERS_BYTES) fields.headers = "Os headers somam mais de 16 KB.";
+  return headers;
+}
+
+function checkRecurrence(value: unknown, fields: Fields): Recurrence | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) {
+    fields.recurrence = "Deve ser um objeto como {\"every\": 2, \"unit\": \"hours\"}.";
+    return null;
+  }
+  for (const key of Object.keys(value)) {
+    if (!["every", "unit", "end_time", "max_runs"].includes(key)) fields[`recurrence.${key}`] = "Campo desconhecido.";
+  }
+  const { every, unit } = value;
+  const end = value.end_time ?? null;
+  const runs = value.max_runs ?? null;
+  if (!whole(every, 1, 100_000)) fields["recurrence.every"] = "Informe um número inteiro a partir de 1.";
+  if (typeof unit !== "string" || !(UNITS as string[]).includes(unit)) fields["recurrence.unit"] = "Use minutes, hours, days ou weeks.";
+  if (end !== null && !whole(end, 1, MAX_TIME)) fields["recurrence.end_time"] = "Informe a data em Unix, em segundos.";
+  if (runs !== null && !whole(runs, 1, 1_000_000_000)) fields["recurrence.max_runs"] = "Informe um número inteiro a partir de 1.";
+  return { every: every as number, unit: unit as Unit, end_time: end as number | null, max_runs: runs as number | null };
+}
+
+function checkRetry(value: unknown, fields: Fields): Retry {
+  const retry: Retry = { max_trys: 1, delay: 30, backoff: "fixed" };
+  if (value === undefined || value === null) return retry;
+  if (!isObject(value)) {
+    fields.retry = "Deve ser um objeto como {\"max_trys\": 3, \"delay\": 30, \"backoff\": \"exponential\"}.";
+    return retry;
+  }
+  for (const key of Object.keys(value)) {
+    if (!["max_trys", "delay", "backoff"].includes(key)) fields[`retry.${key}`] = "Campo desconhecido.";
+  }
+  const trys = value.max_trys ?? retry.max_trys;
+  const delay = value.delay ?? retry.delay;
+  const backoff = value.backoff ?? retry.backoff;
+  if (!whole(trys, 1, MAX_TRYS)) fields["retry.max_trys"] = `Informe um número inteiro de 1 a ${MAX_TRYS}.`;
+  if (!whole(delay, 1, MAX_DELAY)) fields["retry.delay"] = "Informe os segundos, de 1 a 86400 (um dia).";
+  if (backoff !== "fixed" && backoff !== "exponential") fields["retry.backoff"] = "Use fixed ou exponential.";
+  return { max_trys: trys as number, delay: delay as number, backoff: backoff as Retry["backoff"] };
+}
+
+/**
+ * Checks everything but the `id`. Returns the send with the defaults filled
+ * in, or the message for each field that is wrong.
+ */
+export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fields: Fields } {
+  const fields: Fields = {};
+  for (const key of Object.keys(input)) if (!FIELDS.includes(key)) fields[key] = "Campo desconhecido.";
+
+  const url = publicHttps(input.url);
+  if (input.url === undefined || input.url === null || input.url === "") fields.url = "Informe o endereço de destino.";
+  else if (!url) fields.url = BAD_URL;
+
+  const method = typeof input.method === "string" ? input.method.toUpperCase() : (input.method ?? "POST");
+  if (!(METHODS as readonly unknown[]).includes(method)) fields.method = `Use ${METHODS.join(", ")}.`;
+
+  const headers = checkHeaders(input.headers, fields);
+
+  const body = input.body ?? null;
+  if (body !== null && typeof body !== "string") fields.body = "Deve ser um texto. Para enviar JSON, mande o JSON já como texto.";
+  else if (body !== null && bytes(body) > MAX_BODY) fields.body = "O corpo passa de 64 KB.";
+  else if (body !== null && body !== "" && method === "GET") fields.body = "Uma requisição GET não leva corpo.";
+
+  const time = input.time ?? null;
+  if (time !== null && !whole(time, 1, MAX_TIME)) fields.time = "Informe a data em Unix, em segundos (UTC).";
+
+  const recurrence = checkRecurrence(input.recurrence, fields);
+  if (recurrence?.end_time && typeof time === "number" && recurrence.end_time < time) fields["recurrence.end_time"] = "O fim é anterior ao primeiro disparo.";
+
+  const timeout = input.timeout ?? 30;
+  if (!whole(timeout, 1, MAX_TIMEOUT)) fields.timeout = `Informe os segundos, de 1 a ${MAX_TIMEOUT}.`;
+
+  const retry = checkRetry(input.retry, fields);
+
+  const failure = input.on_failure_url ?? null;
+  const failureUrl = failure === null || failure === "" ? null : publicHttps(failure);
+  if (failure !== null && failure !== "" && !failureUrl) fields.on_failure_url = BAD_URL;
+
+  if (Object.keys(fields).length > 0) return { fields };
+  return {
+    spec: {
+      url: url as string,
+      method: method as Method,
+      headers,
+      body: body === "" ? null : (body as string | null),
+      time: time as number | null,
+      recurrence,
+      timeout: timeout as number,
+      retry,
+      on_failure_url: failureUrl,
+    },
+  };
+}
