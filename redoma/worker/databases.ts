@@ -35,6 +35,12 @@ export class Database extends DurableObject<Env> {
     return atomic ? this.ctx.storage.transactionSync(execute) : execute();
   }
 
+  /** Erase everything this object stores. The next `run` starts from an empty database. */
+  async destroy(): Promise<void> {
+    await this.ctx.storage.deleteAll();
+    this.#applied = undefined;
+  }
+
   #migrate(id: string, migrations: string[]): void {
     const applied = this.#applied!;
     for (let i = 0; i < applied.length; i++) {
@@ -95,6 +101,10 @@ export function openDatabase(env: Env, scope: string, id: string, migrations: st
         throw new TypeError('db.batch: pass an array of [sql, ...params] entries, for example [["DELETE FROM notes WHERE id = ?", 1]].');
       }
       return call(statements.map(([sql, ...params]) => statement("batch", sql, params)), true);
+    },
+    async destroy(): Promise<void> {
+      await env.DB.get(env.DB.idFromName(scope + id)).destroy();
+      known = false;
     },
   };
 }

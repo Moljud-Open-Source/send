@@ -105,13 +105,23 @@ try {
   expect(direct.ip === "127.0.0.1", "a client cannot fake its address", JSON.stringify(direct));
   const proxied = await json(`${base}/echo/x`, { headers: { "X-Forwarded-For": "198.51.100.1, 203.0.113.9", "X-Forwarded-Proto": "https" } });
   expect(proxied.ip === "203.0.113.9" && proxied.proto === "https:", "a reverse proxy on the same machine is trusted for address and scheme", JSON.stringify(proxied));
+  // A real alarm, kept by the platform: it rings on its own, and its handler sets it once more.
+  const soon = Date.now() + 500;
+  await fetch(`${base}/alarms/twice-soon?at=${soon}`, { method: "PUT" });
+  let rings: string[] = [];
+  for (let waited = 0; waited < 15_000 && rings.length < 2; waited += 250) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    rings = (await json(`${base}/events`)).map((event: { kind: string }) => event.kind).filter((kind: string) => kind.startsWith("ring "));
+  }
+  expect(rings.join() === `ring twice-soon ${soon},ring twice-soon ${soon + 300}`, "an alarm rings on its own at its time, and again after its handler set it", rings.join());
+  expect((await json(`${base}/alarms/twice-soon`)).at === null, "an alarm that rang is no longer pending");
   await fetch(`${base}/events`, { method: "POST", body: JSON.stringify({ kind: "kept", flag: false }) });
   await fetch(`${base}/blob/kept.txt`, { method: "PUT", body: "still here" });
   await stop(served.child);
 
   writeFileSync(join(project, ".dev.vars"), "API_KEY='pa$$w0rd-${HOME}'\n");
   served = await start([runner, String(port)], /Serving on port/);
-  expect((await json(`${base}/events`))[0]?.kind === "kept", "database rows survive a restart");
+  expect((await json(`${base}/events`)).some((event: { kind: string }) => event.kind === "kept"), "database rows survive a restart");
   expect((await (await fetch(`${base}/blob/kept.txt`)).text()) === "still here", "files survive a restart");
   expect((await json(`${base}/secret`)).length === 16, "a secret with $ characters reaches the app unchanged");
   const second = command([runner, String(port + 1)]);

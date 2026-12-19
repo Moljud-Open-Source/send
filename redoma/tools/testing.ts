@@ -144,6 +144,12 @@ function createApp(runtime: Runtime, scope: string): App {
       const result = (await control(runtime, "/__redoma/cron", { scope, time: at })) as { errors: string[] };
       if (result.errors.length > 0) throw new Error(result.errors.join("\n"));
     },
+    async runAlarms(time: string | Date | number): Promise<void> {
+      const at = new Date(time).getTime();
+      if (Number.isNaN(at)) throw new TypeError(`app.runAlarms: ${JSON.stringify(time)} is not a date. Example: Date.now() + 60_000.`);
+      const result = (await control(runtime, "/__redoma/alarms", { scope, time: at })) as { errors: string[] };
+      if (result.errors.length > 0) throw new Error(result.errors.join("\n"));
+    },
   };
 }
 

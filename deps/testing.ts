@@ -37,4 +37,15 @@ export interface App {
    * await app.runCron("2030-01-01T03:00:00Z"); // "0 3 * * *" jobs see the year 2030
    */
   runCron(time: string | Date): Promise<void>;
+  /**
+   * Ring the alarms set for `time` or earlier, earliest first, and wait for
+   * them, including the ones their handlers set meanwhile. Rejects if a
+   * handler throws (the alarm is dropped, not retried). In tests alarms never
+   * ring on their own, and the real clock does not move: a handler receives
+   * the time its alarm was set for.
+   * @example
+   * await app.fetch("/api/orders/42/remind", { method: "POST" });
+   * await app.runAlarms(Date.now() + 2 * 60 * 60 * 1000); // two hours from now
+   */
+  runAlarms(time: string | Date | number): Promise<void>;
 }

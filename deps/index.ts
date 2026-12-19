@@ -9,6 +9,7 @@
  *   files      store uploads and other blobs   files.ts
  *   secrets    read API keys by name           secrets.ts
  *   cron       run a function on a schedule    cron.ts
+ *   alarms     run a function at an exact time alarms.ts
  *
  * Tests: testing.ts. Globals you may use: globals.ts. Files in
  * `sandbox/public/` are served as they are.
@@ -24,4 +25,5 @@ export interface Deps {
   files: import("./files.ts").Files;
   secrets: import("./secrets.ts").Secrets;
   cron: import("./cron.ts").Cron;
+  alarms: import("./alarms.ts").Alarms;
 }

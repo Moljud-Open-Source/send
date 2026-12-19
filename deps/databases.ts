@@ -32,6 +32,16 @@ export interface Database {
    * ]);
    */
   batch(statements: [sql: string, ...params: SqlParam[]][]): Promise<Record<string, SqlValue>[][]>;
+
+  /**
+   * Delete this database with everything in it, tables included. It cannot be
+   * undone. The next query creates it again, empty, and runs the migrations.
+   * For apps that open one database per thing (per user, per order) and must
+   * not keep it once the thing is gone.
+   * @example
+   * await databases.open(`order-${id}`, ORDER_MIGRATIONS).destroy();
+   */
+  destroy(): Promise<void>;
 }
 
 /**

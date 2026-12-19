@@ -114,6 +114,43 @@ export default function ({ test, assert }: Tests) {
     assert.equal(((await (await app.fetch("/events")).json()) as unknown[]).length, 3);
   });
 
+  test("alarms: ring at their time, earliest first, once, and a handler can set the next", async (app) => {
+    const kinds = async () => ((await (await app.fetch("/events")).json()) as { kind: string }[]).map((event) => event.kind);
+    const at = Date.UTC(2031, 0, 1);
+    assert.equal(await (await app.fetch(`/alarms/late?at=${at + 5000}`, { method: "PUT" })).json(), { at: at + 5000 });
+    await app.fetch(`/alarms/early?at=${at + 1000}`, { method: "PUT" });
+    await app.fetch(`/alarms/early?at=${at + 2000}`, { method: "PUT" }); // replaces the first
+    await app.fetch(`/alarms/twice?at=${at + 3000}`, { method: "PUT" });
+    await app.fetch(`/alarms/gone?at=${at}`, { method: "PUT" });
+    assert.equal((await app.fetch("/alarms/gone", { method: "DELETE" })).status, 204);
+    assert.equal(await (await app.fetch("/alarms/gone")).json(), { at: null });
+
+    await app.runAlarms(at + 999);
+    assert.equal(await kinds(), [], "nothing rings before its time");
+    await app.runAlarms(new Date(at + 4000));
+    assert.equal(await kinds(), [`ring early ${at + 2000}`, `ring twice ${at + 3000}`, "again twice"]);
+    assert.equal(await (await app.fetch("/alarms/early")).json(), { at: null });
+    assert.equal(await (await app.fetch("/alarms/twice")).json(), { at: at + 63_000 });
+    await app.runAlarms(at + 120_000);
+    assert.equal((await kinds()).slice(3), [`ring late ${at + 5000}`, `ring twice ${at + 63_000}`]);
+    await app.runAlarms(at + 999_999_999);
+    assert.equal((await kinds()).length, 5, "a rung alarm does not ring again");
+  });
+
+  test("alarms: a failing handler rejects runAlarms", async (app) => {
+    await app.fetch("/alarms/broken?at=1000", { method: "PUT" });
+    let message = "";
+    await app.runAlarms(2000).catch((error: Error) => (message = error.message));
+    assert(message.includes("alarm failed on purpose"), message);
+  });
+
+  test("databases: destroy erases the database, and the next query starts it again", async (app) => {
+    await app.fetch("/scratch", { method: "POST" });
+    assert.equal(await (await app.fetch("/scratch", { method: "POST" })).json(), { notes: 2 });
+    assert.equal((await app.fetch("/scratch", { method: "DELETE" })).status, 204);
+    assert.equal(await (await app.fetch("/scratch", { method: "POST" })).json(), { notes: 1 });
+  });
+
   test("cron: a failing job rejects runCron", async (app) => {
     let message = "";
     await app.runCron("2026-01-01T12:30:00Z").catch((error: Error) => (message = error.message));

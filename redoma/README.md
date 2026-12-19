@@ -197,7 +197,7 @@ Things to know:
 
 ## Where your data lives
 
-- On Cloudflare: databases are SQLite-backed Durable Objects, files are in an R2 bucket named after your app. Both are created automatically.
+- On Cloudflare: databases are SQLite-backed Durable Objects, pending alarms are Durable Objects too, and files are in an R2 bucket named after your app. All are created automatically.
 - On your computer and on a Linux server: everything is in the `.data/` folder inside the project. **That folder is what you back up.** Stop the service before copying it. `.data/` and the secrets file `.dev.vars` are never committed.
 
 ## Restrict mode
@@ -233,6 +233,7 @@ Be clear about what this is: **a strong guardrail, not a security boundary.** An
 - **Cloudflare's free plan.** 100,000 requests a day, 10 ms of CPU per request and per cron run (waiting on a database or the network is free), 50 outbound `http` calls per request, 5 GB of database storage. An app that uses `cron` takes one of the account's five Cron Triggers.
 - **Databases.** Integers beyond ±2^53 lose precision when read. There are no `BEGIN`/`COMMIT`; use `batch`. Each database is limited to 10 GB.
 - **Cron.** Minute precision, UTC. A run that fails is not retried, and minutes missed while the app was down are not made up.
+- **Alarms.** One pending alarm per key. A ring whose handler fails is tried again a few times, seconds apart, and then dropped, so a handler can run more than once for the same ring. Alarms set while the app was down ring when it comes back.
 - **Files.** Need R2 enabled on the Cloudflare account. `list` returns at most 1000 entries.
 - **Renaming is a new identity.** After `rename`, a published app becomes a new app with empty data, and local data stays under the old name.
 - **Preview deployments for other branches** are not set up; only the production branch is covered.

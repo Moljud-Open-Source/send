@@ -33,8 +33,16 @@ function shared(name: string) {
   return {
     name,
     compatibility_date: COMPATIBILITY_DATE,
-    durable_objects: { bindings: [{ name: "DB", class_name: "Database" }] },
-    exports: { Database: { type: "durable-object", storage: "sqlite" } },
+    durable_objects: {
+      bindings: [
+        { name: "DB", class_name: "Database" },
+        { name: "ALARMS", class_name: "Alarm" },
+      ],
+    },
+    exports: {
+      Database: { type: "durable-object", storage: "sqlite" },
+      Alarm: { type: "durable-object", storage: "sqlite" },
+    },
   };
 }
 

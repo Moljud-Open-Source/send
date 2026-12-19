@@ -2,6 +2,7 @@
 // scheduled ticks to what the sandbox registered.
 import type { Deps } from "../../deps/index.ts";
 import type { Handler, Server } from "../../deps/server.ts";
+import { type AlarmHandler, type TestAlarms, alarmHandle, checkAlarmName } from "./alarms.ts";
 import { type Job, parseCron } from "./cron.ts";
 import { openDatabase } from "./databases.ts";
 import { type Env, PublicError } from "./env.ts";
@@ -12,6 +13,10 @@ import { Router } from "./router.ts";
 interface Instance {
   router: Router;
   jobs: Job[];
+  /** What runs when an alarm rings, by group name. */
+  alarms: Map<string, AlarmHandler>;
+  /** The alarms a test app has set. Empty outside tests, where the platform keeps them. */
+  pending: TestAlarms;
   failure?: Error;
 }
 
@@ -38,7 +43,7 @@ export function createEngine(main: unknown) {
   }
 
   function start(env: Env, scope: string): Instance {
-    const created: Instance = { router: new Router(), jobs: [] };
+    const created: Instance = { router: new Router(), jobs: [], alarms: new Map(), pending: new Map() };
     try {
       if (typeof main !== "function") {
         throw new TypeError("sandbox/main.ts must default-export a function: `export default function main(deps: Deps) { ... }`.");
@@ -91,6 +96,15 @@ export function createEngine(main: unknown) {
           target.jobs.push({ expression, matches: parseCron(expression), handler });
         },
       },
+      alarms: {
+        handle(name: string, handler: AlarmHandler) {
+          checkAlarmName(name);
+          if (typeof handler !== "function") throw new TypeError(`alarms.handle("${name}"): the handler must be a function.`);
+          if (target.alarms.has(name)) throw new TypeError(`alarms.handle("${name}") was called twice. Each name is declared once, at startup.`);
+          target.alarms.set(name, handler);
+          return alarmHandle(env, name, scope === "" ? undefined : target.pending);
+        },
+      },
     };
   }
 
@@ -124,6 +138,23 @@ export function createEngine(main: unknown) {
     await runDue(app, new Date(controller.scheduledTime), "");
   }
 
+  /** An alarm's time came: run what the app declared for its group. Throwing makes the platform try again. */
+  async function ring(env: Env, name: string, key: string, time: number): Promise<void> {
+    const app = instance(env, "");
+    if (app.failure) throw app.failure;
+    const handler = app.alarms.get(name);
+    if (!handler) {
+      console.error(`An alarm of "${name}" rang for ${JSON.stringify(key)}, but the app no longer declares alarms.handle("${name}", ...). It was dropped.`);
+      return;
+    }
+    try {
+      await handler(key, new Date(time));
+    } catch (error) {
+      console.error(`alarm "${name}" failed for ${JSON.stringify(key)}:`, error);
+      throw error;
+    }
+  }
+
   /** Routes for the local runner and the test runner. Unreachable without the token. */
   async function control(request: Request, env: Env, url: URL): Promise<Response> {
     if (url.pathname === "/__redoma/status") {
@@ -148,10 +179,16 @@ export function createEngine(main: unknown) {
       const result = await runDue(app, new Date(time), scope);
       return Response.json(result);
     }
+    if (url.pathname === "/__redoma/alarms" && request.method === "POST") {
+      const { scope, time } = (await request.json()) as { scope: string; time: number };
+      const app = instance(env, scope);
+      if (app.failure) return Response.json({ rang: 0, errors: [`The app failed to start: ${app.failure.message}`] });
+      return Response.json(await ringDue(app, time, scope));
+    }
     return new Response("Unknown control route", { status: 404 });
   }
 
-  return { fetch: fetchHandler, scheduled: scheduledHandler };
+  return { fetch: fetchHandler, scheduled: scheduledHandler, ring };
 }
 
 /** Test apps label their log lines, so the test runner can show each test only its own. */
@@ -176,6 +213,33 @@ async function runDue(app: Instance, time: Date, scope: string): Promise<{ ran: 
     }),
   );
   return { ran: due.length, errors };
+}
+
+const MAX_RINGS = 1000;
+
+/** For tests: ring what is due at `time`, earliest first, until nothing due is left. */
+async function ringDue(app: Instance, time: number, scope: string): Promise<{ rang: number; errors: string[] }> {
+  const errors: string[] = [];
+  let rang = 0;
+  for (;;) {
+    let next: [id: string, alarm: { name: string; key: string; time: number }] | undefined;
+    for (const entry of app.pending) if (entry[1].time <= time && (!next || entry[1].time < next[1].time)) next = entry;
+    if (!next) break;
+    if (rang >= MAX_RINGS) {
+      errors.push(`app.runAlarms rang ${MAX_RINGS} alarms and more are due: a handler is probably setting its own alarm again without moving it forward.`);
+      break;
+    }
+    const [id, alarm] = next;
+    app.pending.delete(id);
+    rang++;
+    try {
+      await app.alarms.get(alarm.name)!(alarm.key, new Date(alarm.time));
+    } catch (error) {
+      console.error(`${tag(scope)}alarm "${alarm.name}" failed for ${JSON.stringify(alarm.key)}:`, error);
+      errors.push(`alarm "${alarm.name}" failed for ${JSON.stringify(alarm.key)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { rang, errors };
 }
 
 /** In tests `deps.http.fetch` is answered by the test's own `http` function, which lives in the test runner. */

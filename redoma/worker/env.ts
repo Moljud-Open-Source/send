@@ -1,8 +1,10 @@
+import type { AlarmObject } from "./alarms.ts";
 import type { Database } from "./databases.ts";
 
 /** Bindings declared by the generated Wrangler config, plus the user's secrets. */
 export interface Env {
   DB: DurableObjectNamespace<Database>;
+  ALARMS: DurableObjectNamespace<AlarmObject>;
   /** Present only when the app uses `deps.files`. */
   FILES?: R2Bucket;
   /** Present when `sandbox/public/` exists. */
