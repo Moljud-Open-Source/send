@@ -59,7 +59,8 @@ curl -X POST https://SEU-EDGE-SEND/sends \
     "recurrence": { "every": 2, "unit": "hours" },
     "timeout": 30,
     "retry": { "max_trys": 3, "delay": 30, "backoff": "exponential" },
-    "on_failure_url": "https://app-de-envio.com.br/falhas/"
+    "on_failure_url": "https://app-de-envio.com.br/falhas/",
+    "comment": "Avisa o cliente do caso 3 a cada andamento"
   }'
 ```
 
@@ -77,6 +78,7 @@ curl -X POST https://SEU-EDGE-SEND/sends \
 | `retry.delay` | não | Segundos até a próxima tentativa. Padrão 30 |
 | `retry.backoff` | não | `fixed` ou `exponential` (a espera dobra a cada tentativa). Padrão `fixed` |
 | `on_failure_url` | não | Recebe um `POST` quando uma execução esgota as tentativas |
+| `comment` | não | Texto livre dizendo o que é este id, até 500 caracteres. Aparece na lista e no detalhe, e a busca o encontra |
 
 Campos desconhecidos são recusados, para um erro de digitação não passar em silêncio.
 
@@ -151,7 +153,7 @@ Todas as rotas exigem `Authorization: Bearer cht_…`. Ler pede `edge-send.readA
 | `DELETE /credentials/:name` | Exclui a credencial |
 | `GET /me` | Quem está chamando e o que pode |
 
-- **Busca** (`q`): um trecho do `id` ou do endereço, com 3 letras ou mais (`q=envio` encontra `app-de-envio.com.br`). Com 1 ou 2 letras, encontra os ids que começam com elas.
+- **Busca** (`q`): um trecho do `id`, do endereço ou do comentário, com 3 letras ou mais (`q=envio` encontra `app-de-envio.com.br`). Com 1 ou 2 letras, encontra os ids que começam com elas.
 - **Filtros**: `status` é um dos estados; `recurring` é `true` ou `false`.
 - **Paginação**: `limit` de 1 a 200 (padrão 50). Quando há mais, a resposta traz `next_cursor`: mande-o em `cursor` para a página seguinte. Não há total nem "ir para a página N", de propósito: contar ou pular milhões de linhas é o que deixaria a lista lenta.
 - **Editar** (`PATCH`): mande só o que muda. Mandar `time` ou `recurrence` recomeça a agenda do zero; sem eles, o disparo continua esperando a execução que já esperava. Em `headers`, o objeto enviado substitui o anterior; para manter um valor guardado sem digitá-lo de novo, mande `"********"` nele.

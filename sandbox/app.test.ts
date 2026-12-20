@@ -87,7 +87,7 @@ export default function ({ test, assert }: Tests) {
     const ok = checkSpec({ url: DEST });
     assert("spec" in ok);
     if ("spec" in ok) {
-      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null });
+      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null, comment: "" });
     }
     for (const url of ["http://exemplo.com/", "https://localhost/", "https://127.0.0.1/", "https://10.0.0.8/x", "https://192.168.1.1/", "https://172.20.0.1/", "https://169.254.169.254/latest", "https://[::1]/", "https://[fd00::1]/", "https://intranet/", "https://api.internal/", "https://user:pass@exemplo.com/", "ftp://exemplo.com", "exemplo.com", "https://0x7f.1/"]) {
       assert.equal(publicHttps(url), null, `refuses ${url}`);
@@ -295,6 +295,18 @@ export default function ({ test, assert }: Tests) {
     assert.equal((await call(app, "PATCH", "/sends/edita", { timeout: 9999 })).data.error.fields.timeout !== undefined, true);
     assert.equal((await call(app, "PATCH", "/sends/edita", { id: "outro" })).status, 400);
     assert.equal(ids((await call(app, "GET", "/sends?q=outro-destino")).data), ["edita"], "the search follows the new address");
+
+    // The comment says what the id is: it is kept, edited alone, listed and found by the search.
+    assert.equal((await create(app, { id: "comentado", time: soon(), comment: "  Fecha o caixa do dia  " })).data.comment, "Fecha o caixa do dia");
+    assert.equal((await get(app, "edita")).comment, "", "a send without a comment has an empty one");
+    assert.equal(ids((await call(app, "GET", "/sends?q=caixa")).data), ["comentado"]);
+    assert.equal((await call(app, "PATCH", "/sends/comentado", { comment: "Confere o estoque" })).data.comment, "Confere o estoque");
+    assert.equal(ids((await call(app, "GET", "/sends?q=estoque")).data), ["comentado"], "the search follows the new comment");
+    assert.equal(ids((await call(app, "GET", "/sends?q=caixa")).data), []);
+    assert.equal(((await call(app, "GET", "/sends?q=estoque")).data.sends as Json[])[0].comment, "Confere o estoque");
+    assert.equal((await call(app, "PATCH", "/sends/comentado", { comment: "x".repeat(501) })).data.error.fields.comment !== undefined, true);
+    assert.equal((await call(app, "PATCH", "/sends/comentado", { comment: 3 })).status, 400);
+    await call(app, "DELETE", "/sends/comentado");
 
     await app.runAlarms(time * 1000 + 10);
     assert.equal(world.hits.length, 0, "the old time no longer counts");

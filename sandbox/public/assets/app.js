@@ -159,7 +159,7 @@ async function drawList() {
   if (!result.ok) return fill(root, head, filters, blank("Não foi possível carregar a lista.", problem(result)));
   const { sends, next_cursor: next } = result.data;
   const rows = sends.map((send) => h("tr", null,
-    h("td", null, h("a", { class: "id", href: `#/s/${encodeURIComponent(send.id)}` }, send.id), h("span", { class: "sub2" }, `por ${send.created_by}`)),
+    h("td", null, h("a", { class: "id", href: `#/s/${encodeURIComponent(send.id)}` }, send.id), send.comment && h("span", { class: "sub2" }, send.comment), h("span", { class: "sub2" }, `por ${send.created_by}`)),
     h("td", { class: "url" }, pill(send.method, "code"), " ", send.url),
     h("td", null, statePill(send.status)),
     h("td", null, when(send.next_run)),
@@ -209,6 +209,8 @@ function drawForm(send) {
   const backoff = h("select", null, opt("fixed", "Fixo: sempre a mesma espera", send?.retry?.backoff ?? "fixed"), opt("exponential", "Exponencial: a espera dobra a cada tentativa", send?.retry?.backoff));
   const failure = input({ type: "url", value: send?.on_failure_url ?? "", placeholder: "https://app-de-envio.com.br/falhas/", spellcheck: false });
 
+  const comment = h("textarea", { rows: 2, maxlength: 500, placeholder: "O que é este disparo e para que serve" }, send?.comment ?? "");
+
   const headerRows = h("div", null);
   const addHeader = (name = "", value = "") => {
     const row = h("div", { class: "hdr-row" },
@@ -246,6 +248,7 @@ function drawForm(send) {
       timeout: whole(timeout) ?? 30,
       retry: { max_trys: whole(trys) ?? 1, delay: whole(delay) ?? 30, backoff: backoff.value },
       on_failure_url: failure.value.trim() || null,
+      comment: comment.value.trim(),
     };
     if (!editing) return { id: id.value.trim(), ...data, time: fromLocalInput(time.value) };
     // Unchanged time and recurrence are left out, so the send keeps the run it is waiting for.
@@ -269,6 +272,7 @@ function drawForm(send) {
     h("section", { class: "panel" },
       h("h3", null, "Requisição"),
       fld("Id", id, { key: "id", help: editing ? "O id não muda." : "Único. Letras minúsculas, números, - e _, até 128 caracteres." }),
+      fld("Comentário (opcional)", comment, { key: "comment", help: "Diz o que é este id. Aparece na lista e é encontrado pela busca. Até 500 caracteres." }),
       h("div", { class: "row2" },
         fld("Método", method, { key: "method" }),
         fld("Tempo limite (segundos)", timeout, { key: "timeout", help: "Sem resposta nesse tempo, a tentativa conta como falha." })),
@@ -351,7 +355,7 @@ async function drawSend(id, editing) {
   const headers = Object.keys(send.headers);
 
   fill(root, back,
-    h("div", { class: "head" }, h("div", null, h("h2", { class: "mono" }, send.id), h("p", { class: "lead" }, statePill(send.status), ` Cadastrado por ${send.created_by} em ${when(send.created_at)}.`)), actions),
+    h("div", { class: "head" }, h("div", null, h("h2", { class: "mono" }, send.id), h("p", { class: "lead" }, statePill(send.status), ` Cadastrado por ${send.created_by} em ${when(send.created_at)}.`), send.comment && h("p", { class: "lead" }, send.comment)), actions),
     h("div", { class: "split" },
       h("section", { class: "panel" },
         h("h3", null, "Requisição"),

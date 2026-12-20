@@ -40,7 +40,7 @@ const BAD_CURSOR = () => fail(400, "invalid_request", "cursor inválido: use o n
 
 type IndexRow = {
   id: string; url: string; method: string; status: Status; next_run: number | null; recurring: number; every: number | null; unit: string | null;
-  created_by: string; created_at: number; finished_at: number | null; last_status_code: number | null;
+  created_by: string; created_at: number; finished_at: number | null; last_status_code: number | null; comment: string;
 };
 
 export function sendRoutes(server: Server, ctx: Ctx): void {
@@ -136,7 +136,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
 
     // One row more than asked tells whether there is a next page, without counting anything.
     const rows = await ctx.index.query<IndexRow>(
-      `SELECT id, url, method, status, next_run, recurring, every, unit, created_by, created_at, finished_at, last_status_code
+      `SELECT id, url, method, status, next_run, recurring, every, unit, created_by, created_at, finished_at, last_status_code, comment
        FROM sends ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC, id DESC LIMIT ?`,
       ...params, limit + 1,
     );
@@ -146,7 +146,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
       sends: page.map((row) => ({
         id: row.id, url: row.url, method: row.method, status: row.status, next_run: seconds(row.next_run),
         recurrence: row.recurring ? { every: row.every, unit: row.unit } : null,
-        created_by: row.created_by, created_at: seconds(row.created_at), finished_at: seconds(row.finished_at), last_status_code: row.last_status_code,
+        created_by: row.created_by, created_at: seconds(row.created_at), finished_at: seconds(row.finished_at), last_status_code: row.last_status_code, comment: row.comment,
       })),
       next_cursor: rows.length > limit && last ? encode([last.created_at, last.id]) : null,
     });

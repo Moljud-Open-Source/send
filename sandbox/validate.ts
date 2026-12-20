@@ -19,6 +19,8 @@ export type Spec = {
   timeout: number;
   retry: Retry;
   on_failure_url: string | null;
+  /** What this send is, in the words of who registered it. Empty when nobody wrote one. */
+  comment: string;
 };
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
@@ -29,6 +31,7 @@ export const ID = /^[a-z0-9_-]{1,128}$/;
 export const MAX_BODY = 64 * 1024;
 export const MAX_TIMEOUT = 300;
 export const MAX_TRYS = 20;
+export const MAX_COMMENT = 500;
 const MAX_DELAY = 24 * 60 * 60;
 const MAX_HEADERS = 50;
 const MAX_HEADERS_BYTES = 16 * 1024;
@@ -36,7 +39,7 @@ const MAX_TIME = 4_102_444_800; // the year 2100: anything later is a mistake (m
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
 /** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
 const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
-const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url"];
+const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment"];
 
 /** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
 export const MASK = "********";
@@ -170,6 +173,10 @@ export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fi
   const failureUrl = failure === null || failure === "" ? null : publicHttps(failure);
   if (failure !== null && failure !== "" && !failureUrl) fields.on_failure_url = BAD_URL;
 
+  const comment = typeof input.comment === "string" ? input.comment.trim() : (input.comment ?? "");
+  if (typeof comment !== "string") fields.comment = "Deve ser um texto.";
+  else if (comment.length > MAX_COMMENT) fields.comment = `O comentário passa de ${MAX_COMMENT} caracteres.`;
+
   if (Object.keys(fields).length > 0) return { fields };
   return {
     spec: {
@@ -182,6 +189,7 @@ export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fi
       timeout: timeout as number,
       retry,
       on_failure_url: failureUrl,
+      comment: comment as string,
     },
   };
 }

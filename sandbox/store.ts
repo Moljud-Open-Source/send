@@ -11,7 +11,7 @@ import { MASK, type Spec } from "./validate.ts";
 //   it is shared, so a million sends are a million small databases.
 // - The index, one database for all: one row per send with what the list
 //   shows and filters by. It never holds headers or body. `sends_search` is
-//   the search by a piece of the id or of the address.
+//   the search by a piece of the id, of the address or of the comment.
 //
 // The send's own database is written first. If the index cannot be written,
 // the send is marked `stale` and the index is brought up to date the next
@@ -85,6 +85,17 @@ const INDEX_MIGRATIONS = [
   "CREATE TRIGGER sends_search_insert AFTER INSERT ON sends BEGIN INSERT INTO sends_search (rowid, id, url) VALUES (new.n, new.id, new.url); END",
   "CREATE TRIGGER sends_search_delete AFTER DELETE ON sends BEGIN DELETE FROM sends_search WHERE rowid = old.n; END",
   "CREATE TRIGGER sends_search_update AFTER UPDATE OF url ON sends BEGIN UPDATE sends_search SET url = new.url WHERE rowid = new.n; END",
+  // The comment: what the send is. Shown in the list and found by the search, so the search table is rebuilt with it.
+  "ALTER TABLE sends ADD COLUMN comment TEXT NOT NULL DEFAULT ''",
+  "DROP TRIGGER sends_search_insert",
+  "DROP TRIGGER sends_search_delete",
+  "DROP TRIGGER sends_search_update",
+  "DROP TABLE sends_search",
+  "CREATE VIRTUAL TABLE sends_search USING fts5 (id, url, comment, tokenize = 'trigram')",
+  "INSERT INTO sends_search (rowid, id, url, comment) SELECT n, id, url, comment FROM sends",
+  "CREATE TRIGGER sends_search_insert AFTER INSERT ON sends BEGIN INSERT INTO sends_search (rowid, id, url, comment) VALUES (new.n, new.id, new.url, new.comment); END",
+  "CREATE TRIGGER sends_search_delete AFTER DELETE ON sends BEGIN DELETE FROM sends_search WHERE rowid = old.n; END",
+  "CREATE TRIGGER sends_search_update AFTER UPDATE OF url, comment ON sends BEGIN UPDATE sends_search SET url = new.url, comment = new.comment WHERE rowid = new.n; END",
 ];
 
 const SEND_MIGRATIONS = [
@@ -122,13 +133,14 @@ const indexValues = (state: State) =>
   [
     state.spec.url, state.spec.method, state.status, state.next_run, state.spec.recurrence !== null,
     state.spec.recurrence?.every ?? null, state.spec.recurrence?.unit ?? null, state.finished_at, state.last_status_code,
+    state.spec.comment ?? "",
   ] as const;
 
 /** Adds the send to the index. False when the id is already there. */
 export async function insertIndex(ctx: Ctx, state: State): Promise<boolean> {
   const rows = await ctx.index.query(
-    `INSERT OR IGNORE INTO sends (id, url, method, status, next_run, recurring, every, unit, finished_at, last_status_code, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    `INSERT OR IGNORE INTO sends (id, url, method, status, next_run, recurring, every, unit, finished_at, last_status_code, comment, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     state.id, ...indexValues(state), state.created_by, state.created_at,
   );
   return rows.length > 0;
@@ -140,7 +152,7 @@ export async function save(ctx: Ctx, db: Database, state: State): Promise<void> 
   await write();
   try {
     await ctx.index.query(
-      "UPDATE sends SET url = ?, method = ?, status = ?, next_run = ?, recurring = ?, every = ?, unit = ?, finished_at = ?, last_status_code = ? WHERE id = ?",
+      "UPDATE sends SET url = ?, method = ?, status = ?, next_run = ?, recurring = ?, every = ?, unit = ?, finished_at = ?, last_status_code = ?, comment = ? WHERE id = ?",
       ...indexValues(state), state.id,
     );
     if (!state.stale) return;
@@ -184,6 +196,7 @@ export function view(state: State) {
     timeout: state.spec.timeout,
     retry: state.spec.retry,
     on_failure_url: state.spec.on_failure_url,
+    comment: state.spec.comment ?? "",
     status: state.status,
     next_run: seconds(state.next_run),
     run: state.run,
