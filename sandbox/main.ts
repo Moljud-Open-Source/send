@@ -9,11 +9,12 @@ import { wake } from "./runner.ts";
 import { openIndex } from "./store.ts";
 
 /**
- * Moljud Edge Send: scheduled HTTPS requests.
+ * Edge Send: scheduled HTTPS requests.
  *
  * A send is a request (address, headers, body) registered to be made at a
  * time, tried again when it fails, and repeated if it recurs: every 2 hours,
- * every day, every week. How to use and set it up is in LEIAME.md.
+ * every day, every week. How to set it up is in README.md; the API
+ * is in docs/api.md.
  *
  * It keeps no users of its own. People and services are known to Chancela,
  * which says what they may do here: its administrators and its root do everything;

@@ -9,7 +9,7 @@ import { PUBLIC_ORIGIN, publicOrigin } from "./http.ts";
 // there is this app's own schema. The rule is the Moljud Auth Standard:
 // https://github.com/Moljud-Open-Source/Moljud-Auth-Specs
 //
-// Two secrets configure it (see LEIAME.md, "Como configurar"):
+// Two secrets configure it (see README.md, "Setup"):
 //   CHANCELA_URL      the address of the Chancela installation
 //   CHANCELA_API_KEY  the credential (chk_…) of this app, created in Chancela's panel
 

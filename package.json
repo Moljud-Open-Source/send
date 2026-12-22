@@ -2,7 +2,7 @@
   "name": "edge-send",
   "version": "0.1.0",
   "private": true,
-  "description": "Moljud Edge Send: scheduled HTTPS requests with retries and recurrence, for Cloudflare Workers and Linux.",
+  "description": "Edge Send: scheduled HTTPS requests with retries and recurrence, with sign-in through Chancela. Built on Redoma, for Cloudflare Workers and Linux.",
   "license": "MIT",
   "type": "module",
   "engines": {

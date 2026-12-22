@@ -4,10 +4,10 @@
 // brand in sandbox/public/label/.
 //
 // What an update does to each part of the project:
-// - sandbox/, deps/, redoma/ and edge-send/ become exactly the new
+// - sandbox/, deps/, redoma/, edge-send/ and docs/ become exactly the new
 //   version's, except sandbox/public/label/: there only files that are
 //   missing here are added, and nothing is overwritten or deleted.
-// - Every other file of the new version (README.md, AGENTS.md...)
+// - Every other file of the new version (README.md, SECURITY.md, AGENTS.md...)
 //   is written over the one here. Files only this project has, outside those
 //   folders, are left alone.
 // - package.json is merged: the new version's, with this project's `name`,
@@ -29,9 +29,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { LABEL, ROOT, confirmByTyping, fail, ok, readPackage, refreshRestrictLock, requireProject, requireTerminal, run, say, type PackageJson } from "./tools.ts";
 
-const DEFAULT_SOURCE = "https://github.com/NEWMOLJUD/send.git#main";
+const DEFAULT_SOURCE = "https://github.com/Moljud-Open-Source/send.git#main";
 /** Folders that become exactly the new version's (except the label). */
-const REPLACED = ["sandbox", "deps", "redoma", "edge-send"];
+const REPLACED = ["sandbox", "deps", "redoma", "edge-send", "docs"];
 /** Left by the layout before Redoma moved into redoma/: removed when found. */
 const RETIRED = ["engine", "scripts", ".agents/redoma.md", ".claude/rules/redoma.md"];
 /** Handled on their own, never copied as they are. */
