@@ -17,3 +17,7 @@ npm run dev
 ```bash
 npm run test
 ```
+
+## Licença
+
+O código é [MIT](LICENSE). A marca da Moljud, em `sandbox/public/label/`, não é: veja [LICENSE-BRAND.md](LICENSE-BRAND.md).

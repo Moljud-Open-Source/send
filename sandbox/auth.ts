@@ -1,5 +1,5 @@
 import type { Server } from "../deps/server.ts";
-import { ChancelaError, configProblems, FLAGS, resolveApiToken, resolveSession, type Can, type Identity, type Refusal, type Role, type Trouble } from "./chancela.ts";
+import { ChancelaError, configProblems, PROPS, resolveApiToken, resolveSession, type Can, type Identity, type Refusal, type Trouble } from "./chancela.ts";
 import type { Ctx } from "./http.ts";
 import { cookie, empty, fail, json, ownOrigin, sameOrigin } from "./http.ts";
 
@@ -14,12 +14,12 @@ import { cookie, empty, fail, json, ownOrigin, sameOrigin } from "./http.ts";
 //   routes from the browser.
 
 /** The e-mail is the id of a person or service. `username` is the part before the @, used as the name on screen. */
-export type User = { email: string; role: Role; username: string; can: Can };
+export type User = { email: string; admin: boolean; username: string; can: Can };
 
 /**
  * What a route asks of the caller:
- * - read: any access (`edge-send.readAll` or more);
- * - edit: `edge-send.editAll` or `administrador`.
+ * - read: any access (`readAll` or more);
+ * - edit: `writeAll`, or being an administrator or the root of Chancela.
  */
 export type Need = "read" | "edit";
 
@@ -84,11 +84,11 @@ export function guarded(ctx: Ctx, need: Need, handler: Guarded) {
     } catch (error) {
       return troubleResponse(error);
     }
-    if (!who.role || !who.can) {
-      return fail(403, "no_access", `Sem acesso ao Edge Send: falta a prop role ou uma das permissões ${FLAGS.readAll} e ${FLAGS.editAll} no Chancela.`);
+    if (!who.can) {
+      return fail(403, "no_access", `Sem acesso ao Edge Send: falta a permissão ${PROPS.read} (ver) ou ${PROPS.write} (ver e alterar). Quem a marca é um administrador do Chancela.`);
     }
-    if (need === "edit" && !who.can.edit) return fail(403, "forbidden", `Este perfil só consulta: para cadastrar ou alterar falta a permissão ${FLAGS.editAll}.`);
-    return handler(request, { email: who.email, role: who.role, username: who.email.split("@")[0], can: who.can }, params);
+    if (need === "edit" && !who.can.edit) return fail(403, "forbidden", `Este perfil só consulta: para cadastrar ou alterar falta a permissão ${PROPS.write}, que um administrador do Chancela marca.`);
+    return handler(request, { email: who.email, admin: who.admin, username: who.email.split("@")[0], can: who.can }, params);
   };
 }
 

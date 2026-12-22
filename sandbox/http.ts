@@ -13,15 +13,13 @@ import type { Secrets } from "../deps/secrets.ts";
 export type Ctx = { index: Database; credentials: Database; databases: Databases; secrets: Secrets; http: Http; alarm: Alarm };
 export type Fields = Record<string, string>;
 
-export const APP_NAME = "Moljud Edge Send";
-
 /** The largest request the API reads: a 64 KB body, escaped inside JSON, and room for the rest. */
 const MAX_REQUEST = 400_000;
 
-const STRICT_CSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
-// The panel also loads the brand fonts. The notice pages do not.
-const FONTS_CSP =
-  "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+// The brand (sandbox/public/label/) may bring its fonts from /label/ or from Google Fonts.
+// Nothing else comes from another site.
+const CSP =
+  "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 export function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
@@ -36,7 +34,7 @@ export function fail(status: number, code: string, message: string, fields?: Fie
   return json({ error: fields ? { code, message, fields } : { code, message } }, status);
 }
 
-export function page(html: string, fonts = false, status = 200): Response {
+export function page(html: string, status = 200): Response {
   return new Response(html, {
     status,
     headers: {
@@ -47,7 +45,7 @@ export function page(html: string, fonts = false, status = 200): Response {
       "X-Frame-Options": "DENY",
       "X-Content-Type-Options": "nosniff",
       "Strict-Transport-Security": "max-age=31536000",
-      "Content-Security-Policy": fonts ? FONTS_CSP : STRICT_CSP,
+      "Content-Security-Policy": CSP,
     },
   });
 }

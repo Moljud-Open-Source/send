@@ -2,46 +2,60 @@
 
 Orquestrador de disparos HTTPS agendados. Você cadastra uma requisição (endereço, headers, corpo) e o Edge Send a envia no horário definido, tenta de novo se falhar e, se for recorrente, repete de tempos em tempos (a cada 2 horas, todos os dias, toda semana).
 
-Este sistema **não guarda usuários, senhas, sessões nem tokens**. Tudo isso vem do [Chancela](https://github.com/NEWMOLJUD/checkin): a cada requisição o Edge Send pergunta ao Chancela quem está chamando, então desativar alguém, mudar uma permissão ou revogar um token vale na hora.
+Este sistema **não guarda usuários, senhas, sessões nem tokens**. Tudo isso vem do [Chancela](https://github.com/Moljud-Open-Source/Chancela): a cada requisição o Edge Send pergunta ao Chancela quem está chamando, então desativar alguém, mudar uma permissão ou revogar um token vale na hora.
 
 ## Quem pode o quê
 
-Do Chancela, o Edge Send lê três props e nunca escreve nada lá:
+O Edge Send segue o [padrão de autorização da Moljud](https://github.com/Moljud-Open-Source/Moljud-Auth-Specs). Do Chancela, lê se a pessoa é **administradora ou root de lá** e as duas permissões (props) deste app, **`readAll`** e **`writeAll`**. O próprio sistema as define no Chancela: ele envia o seu schema antes da primeira pergunta. Nada mais é escrito lá.
 
-| Prop | Tipo | O que dá aqui |
-|---|---|---|
-| `role` | texto | `administrador` faz tudo. `funcionario` e `visitante` dependem das permissões |
-| `edge-send.readAll` | sim/não | Ver todos os disparos e o histórico |
-| `edge-send.editAll` | sim/não | Ver tudo e também cadastrar, editar, pausar, retomar e excluir disparos, e cadastrar, trocar e excluir credenciais |
+| Ação | Administrador ou root do Chancela | `writeAll` | `readAll` | sem permissão |
+|---|---|---|---|---|
+| Ver os disparos, o histórico e os nomes das credenciais | sim | sim | sim | não |
+| Cadastrar, editar, pausar, retomar e excluir disparos | sim | sim | não | não |
+| Cadastrar, trocar e excluir credenciais | sim | sim | não | não |
 
-- Uma permissão só vale marcada como **sim** (o booleano `true`).
-- `role` ausente ou com outro valor não entra, mesmo com permissões.
-- Todo autenticado com acesso vê e gerencia todos os disparos: não há separação por dono. Cada disparo registra quem o cadastrou (`created_by`).
-- O valor de um header nunca volta, para ninguém: a API e a tela mostram `********`.
+- Uma permissão só vale marcada como **sim** (o booleano `true`). O texto `"true"` e o número `1` não valem.
+- `writeAll` inclui `readAll`. Não há outro nível: nada é só de administrador.
+- Quem não se identificou recebe 401; quem não tem a permissão, 403, com o nome do que falta; com o Chancela fora do ar, a resposta é 503.
+- Todo autenticado com acesso vê todos os disparos: não há separação por dono. Cada disparo registra quem o cadastrou (`created_by`).
+- O valor de um header ou de uma credencial nunca volta, para ninguém: a API e a tela mostram `********`.
+
+### O que é público
+
+Sem login respondem só os arquivos estáticos (`/assets/` e `/label/`), a página de saída (`/saiu`) e a página inicial, que manda para o login do Chancela ou mostra os passos de configuração (os nomes do que falta, nunca os valores). Todo o resto exige identificação.
+
+### Vindo da versão anterior (`role` e `edge-send.*`)
+
+As props antigas não valem mais nada aqui. Para cada pessoa ou conta de serviço manter o que fazia:
+
+| Antes | Depois |
+|---|---|
+| `role` = `administrador` | Administrador do Chancela, ou `writeAll` neste app |
+| `edge-send.editAll` | `writeAll` |
+| `edge-send.readAll` | `readAll` |
 
 ## Como configurar
 
-Quem administra o Chancela faz os passos 1 a 3. Quem publica este sistema faz o passo 4. Enquanto faltar algo, a página inicial mostra estes mesmos passos.
+Quem administra o Chancela faz os passos 1 e 3. Quem publica este sistema faz o passo 2. Enquanto faltar algo, a página inicial mostra estes mesmos passos.
 
-1. **Acrescente as duas permissões ao schema** do Chancela (**Schema**): `edge-send.readAll` e `edge-send.editAll`, do tipo sim/não. A prop `role` já vem do schema dos usuários internos.
-2. **Cadastre este sistema como app**, em **Apps → Criar app**. O painel mostra a credencial (`chk_…`) **uma única vez**: guarde-a para o passo 4. Na tela do app:
-   - em *Permissões por prop*, marque **Ler** em `role`, `edge-send.readAll` e `edge-send.editAll`, e só nelas;
-   - em *Sites deste app*, escreva o endereço deste sistema;
-   - marque **Permitir tokens de API pessoais**: é com eles que os serviços chamam a API.
-3. **Defina o `role` e as permissões de cada pessoa**, em **Usuários**.
-4. **Cadastre os secrets deste sistema**, no painel da Cloudflare: **Workers & Pages** → o Worker → **Settings** → **Variables and Secrets** → **Add** → tipo **Secret**.
+1. **Cadastre este sistema como app** no Chancela, em **Apps → Criar app**. O painel mostra a credencial (`chk_…`) **uma única vez**: guarde-a para o passo 2. Na tela do app:
+   - Em *Sites deste app*, escreva o endereço deste sistema. Sem isso o Chancela não devolve ninguém para cá.
+   - Marque **Permitir tokens de API pessoais**. É com eles que os serviços chamam a API.
+2. **Cadastre os secrets deste sistema**, no painel da Cloudflare: **Workers & Pages** → o Worker → **Settings** → **Variables and Secrets** → **Add** → tipo **Secret**.
 
 | Nome | Obrigatório | Para que serve |
 |---|---|---|
 | `CHANCELA_URL` | Sim | O endereço do Chancela, como `https://chancela.suaempresa.com` |
-| `CHANCELA_API_KEY` | Sim | A credencial `chk_…` do passo 2 |
+| `CHANCELA_API_KEY` | Sim | A credencial `chk_…` do passo 1 |
 | `PUBLIC_ORIGIN` | Não | Só se as pessoas abrem o sistema por um domínio que apenas **encaminha** para o Worker: o endereço que aparece no navegador, como `https://send.suaempresa.com` |
 
    Para rodar no seu computador (`npm run dev`), use `npm run secret set NOME`, uma vez para cada nome: o comando pede o valor em um prompt oculto. Nunca coloque esses valores em arquivos do repositório nem em conversas.
 
+3. **Marque as permissões de cada pessoa e de cada conta de serviço**, em **Usuários**. `readAll` e `writeAll` aparecem dentro deste app depois que alguém o abre com os secrets cadastrados. Administradores e o root do Chancela não precisam de nada marcado.
+
 ### Tokens para serviços
 
-As credenciais da API são **tokens pessoais do Chancela** (`cht_…`); o Edge Send não cria nem guarda nenhuma. Para um serviço, crie no Chancela uma conta só dele, com `role` `funcionario` e `edge-send.editAll`, entre com essa conta e gere o token no perfil (`/me`, em **Tokens de API**, escolhendo este app). O token vale até 365 dias: lembre de renová-lo.
+As credenciais da API são **tokens pessoais do Chancela** (`cht_…`); o Edge Send não cria nem guarda nenhuma. Para um serviço, crie no Chancela uma conta só dele, com `writeAll` neste app, entre com essa conta e gere o token no perfil (`/me`, em **Tokens de API**, escolhendo este app). O token vale até 365 dias: lembre de renová-lo.
 
 ## O disparo
 
@@ -136,7 +150,7 @@ Em vez de escrever um token dentro de cada disparo, cadastre-o uma vez em **Cred
 
 ## API
 
-Todas as rotas exigem `Authorization: Bearer cht_…`. Ler pede `edge-send.readAll`; o resto pede `edge-send.editAll`. Datas entram e saem em Unix, em segundos. Todo erro tem o formato `{"error": {"code": "…", "message": "…", "fields": {…}}}`: decida pelo `code`; `fields`, quando vem, diz o que há de errado em cada campo.
+Todas as rotas exigem `Authorization: Bearer cht_…`. Ler pede `readAll`; o resto pede `writeAll`. Datas entram e saem em Unix, em segundos. Todo erro tem o formato `{"error": {"code": "…", "message": "…", "fields": {…}}}`: decida pelo `code`; `fields`, quando vem, diz o que há de errado em cada campo.
 
 | Rota | Ação |
 |---|---|
@@ -167,7 +181,19 @@ Todas as rotas exigem `Authorization: Bearer cht_…`. Ler pede `edge-send.readA
 
 ## A tela
 
-A página inicial é o painel: a lista com busca e filtros, as credenciais, o formulário de cadastro e edição (com as mesmas regras da API; a data é digitada no fuso do navegador) e a página de cada disparo, com pausar, retomar, editar, excluir e o histórico. Quem só tem `edge-send.readAll` vê tudo e não altera nada.
+A página inicial é o painel: a lista com busca e filtros, as credenciais, o formulário de cadastro e edição (com as mesmas regras da API; a data é digitada no fuso do navegador) e a página de cada disparo, com pausar, retomar, editar, excluir e o histórico. Quem só tem `readAll` vê tudo e não altera nada.
+
+## Marca
+
+O nome, as cores, os logotipos e o ícone ficam em `sandbox/public/label/`, e só ali. Para usar a sua marca, troque os arquivos dessa pasta; nenhum código muda. A marca que vem no repositório é da Moljud e não é coberta pela licença MIT: veja [LICENSE-BRAND.md](../LICENSE-BRAND.md).
+
+## Atualizar
+
+```bash
+npm run update
+```
+
+Traz a versão mais nova do Edge Send e mantém a sua marca (`sandbox/public/label/`) e o que estiver listado em `package.json` → `edge-send.keep`. O resto é substituído. Mostra o que vai mudar e pede confirmação; exige o repositório sem alterações pendentes. Para trazer só o motor Redoma mais novo, use `npm run update-redoma`.
 
 ## Como funciona por dentro
 
@@ -189,4 +215,4 @@ A página inicial é o painel: a lista com busca e filtros, as credenciais, o fo
 
 ## Onde está cada coisa
 
-`main.ts` liga tudo. `validate.ts` é o contrato do disparo. `store.ts` é onde ele mora (o banco de cada disparo e o índice). `runner.ts` é o que acontece quando o alarm toca: enviar, tentar de novo, repetir. `routes.ts` é a API dos disparos e `credentials.ts` a das credenciais, com a troca de `{{NOME}}`. `chancela.ts` é o único arquivo que fala com o Chancela e `auth.ts` descobre quem faz cada requisição. `pages.ts` serve as páginas, e `public/assets/` tem o script e o estilo do painel. `app.test.ts` são os testes.
+`main.ts` liga tudo. `validate.ts` é o contrato do disparo. `store.ts` é onde ele mora (o banco de cada disparo e o índice). `runner.ts` é o que acontece quando o alarm toca: enviar, tentar de novo, repetir. `routes.ts` é a API dos disparos e `credentials.ts` a das credenciais, com a troca de `{{NOME}}`. `chancela.ts` é o único arquivo que fala com o Chancela e `auth.ts` descobre quem faz cada requisição. `label.ts` lê a marca de `public/label/`. `pages.ts` serve as páginas, e `public/assets/` tem o script e o estilo do painel. `app.test.ts` são os testes.

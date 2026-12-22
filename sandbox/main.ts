@@ -16,8 +16,8 @@ import { openIndex } from "./store.ts";
  * every day, every week. How to use and set it up is in LEIAME.md.
  *
  * It keeps no users of its own. People and services are known to Chancela,
- * and props there decide what they may do here: `role` and the flags
- * `edge-send.readAll` and `edge-send.editAll`.
+ * which says what they may do here: its administrators and its root do everything;
+ * for the others, the props `readAll` and `writeAll`.
  *
  *   validate.ts   the contract: what a send may be
  *   store.ts      where a send lives: its own database, and the index for the list

@@ -90,6 +90,7 @@ try {
   expect(tests.code === 0 && /\d+ tests passed/.test(tests.output), "npm run test passes on the fixture app", tests.output);
   const config = readFileSync(join(project, "wrangler.jsonc"), "utf8");
   expect(config.includes('"r2_buckets"') && config.includes('"* * * * *"'), "wrangler.jsonc gained the R2 binding and the cron trigger because the app uses them");
+  expect(config.includes('"assets_navigation_has_no_effect"'), "wrangler.jsonc lets browser page loads reach the app's routes instead of 404.html");
 
   console.log("2. the Linux runner: front door, secrets, data that survives a restart");
   const port = 39000 + (process.pid % 900);

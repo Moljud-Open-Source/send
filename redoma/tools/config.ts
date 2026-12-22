@@ -33,6 +33,10 @@ function shared(name: string) {
   return {
     name,
     compatibility_date: COMPATIBILITY_DATE,
+    // Without it, Cloudflare answers a browser's page load that matches no file
+    // in sandbox/public/ with 404.html and never asks the app, so routes like
+    // "/admin" work for fetch() and curl but show "not found" in a browser.
+    compatibility_flags: ["assets_navigation_has_no_effect"],
     durable_objects: {
       bindings: [
         { name: "DB", class_name: "Database" },

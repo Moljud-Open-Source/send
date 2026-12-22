@@ -1,5 +1,5 @@
 import type { App, Tests } from "../deps/testing.ts";
-import { canOf } from "./chancela.ts";
+import { canOf, SCHEMA } from "./chancela.ts";
 import { checkSpec, publicHttps } from "./validate.ts";
 
 // Nothing here reaches the network. Every test answers the app's outbound calls with
@@ -10,16 +10,20 @@ import { checkSpec, publicHttps } from "./validate.ts";
 const CHANCELA = "https://chancela.exemplo.com";
 const KEY = "chk_madeupmadeupmadeupmadeupmadeupmadeupmade";
 const secrets = { CHANCELA_URL: `${CHANCELA}/`, CHANCELA_API_KEY: KEY };
-const ANA = "cht_ana0000000000000000000000000000"; // administrador
-const BIA = "cht_bia0000000000000000000000000000"; // funcionario, readAll
-const CAIO = "cht_caio000000000000000000000000000"; // funcionario, editAll (a service account)
-const DAVI = "cht_davi000000000000000000000000000"; // funcionario, no flag
+const ANA = "cht_ana0000000000000000000000000000"; // administrator of Chancela
+const BIA = "cht_bia0000000000000000000000000000"; // readAll
+const CAIO = "cht_caio000000000000000000000000000"; // writeAll (a service account)
+const DAVI = "cht_davi000000000000000000000000000"; // signed in, no permission
+const ROOT = "cht_root000000000000000000000000000"; // root of Chancela
+const ODD = "cht_odd0000000000000000000000000000"; // values that look like a permission and are not
 const COOKIE = "session-token-for-ana-0000000";
-const USERS: Record<string, { email: string; props: Json }> = {
-  [ANA]: { email: "ana@exemplo.com", props: { role: "administrador" } },
-  [BIA]: { email: "bia@exemplo.com", props: { role: "funcionario", "edge-send.readAll": true } },
-  [CAIO]: { email: "servico@exemplo.com", props: { role: "funcionario", "edge-send.editAll": true } },
-  [DAVI]: { email: "davi@exemplo.com", props: { role: "funcionario" } },
+const USERS: Record<string, { email: string; admin: boolean; root: boolean; props: Json }> = {
+  [ANA]: { email: "ana@exemplo.com", admin: true, root: false, props: {} },
+  [BIA]: { email: "bia@exemplo.com", admin: false, root: false, props: { readAll: true, writeAll: false } },
+  [CAIO]: { email: "servico@exemplo.com", admin: false, root: false, props: { readAll: false, writeAll: true } },
+  [DAVI]: { email: "davi@exemplo.com", admin: false, root: false, props: { readAll: false, writeAll: false } },
+  [ROOT]: { email: "root@exemplo.com", admin: false, root: true, props: {} },
+  [ODD]: { email: "eva@exemplo.com", admin: false, root: false, props: { role: "administrador", readAll: "true", writeAll: 1, "edge-send.editAll": true } },
 };
 const DEST = "https://app-de-envio.com.br/send/";
 const HOOK = "https://app-de-envio.com.br/falhas/";
@@ -29,9 +33,9 @@ const DAY = 24 * HOUR;
 
 type Json = Record<string, any>;
 type Hit = { url: string; method: string; headers: Record<string, string>; body: string };
-type World = { hits: Hit[]; hooks: Json[]; answers: number[]; chancelaCalls: number };
+type World = { hits: Hit[]; hooks: Json[]; answers: number[]; chancelaCalls: number; chancelaDown: boolean; schemas: Json[]; schemaDown: boolean };
 
-const newWorld = (): World => ({ hits: [], hooks: [], answers: [], chancelaCalls: 0 });
+const newWorld = (): World => ({ hits: [], hooks: [], answers: [], chancelaCalls: 0, chancelaDown: false, schemas: [], schemaDown: false });
 
 /** Answers every outbound call of the app. The destination answers 200 unless `answers` says otherwise, one entry per request. */
 function outside(world: World) {
@@ -41,6 +45,11 @@ function outside(world: World) {
     if (url.origin === CHANCELA) {
       world.chancelaCalls++;
       if (request.headers.get("Authorization") !== `Bearer ${KEY}`) return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+      if (world.chancelaDown) return new Response("bad gateway", { status: 502 });
+      if (request.method === "PUT" && url.pathname === "/api/v1/schema") {
+        world.schemas.push(JSON.parse(body) as Json);
+        return world.schemaDown ? Response.json({ error: { code: "invalid_schema" } }, { status: 422 }) : Response.json({ schema: JSON.parse(body) as Json, version: 1 });
+      }
       const token = (JSON.parse(body) as Json).token as string | null;
       if (url.pathname === "/api/v1/tokens/resolve") {
         const user = USERS[token ?? ""];
@@ -83,6 +92,20 @@ export default function ({ test, assert }: Tests) {
   /** A whole second a little ahead of the clock, as the API's Unix time. */
   const soon = (ms = HOUR) => Math.floor((Date.now() + ms) / 1000);
 
+  // First on purpose: the schema is sent once per instance of the server, and the instance is this whole file.
+  scene("the app sends its own schema before its first question, and a failure there does not stop the sign-in", async (app, world) => {
+    world.schemaDown = true;
+    assert.equal((await call(app, "GET", "/me")).status, 200, "signs in although the schema was refused");
+    assert.equal((await call(app, "GET", "/me")).status, 200);
+    assert.equal(world.schemas.length, 2, "a refused schema is tried again");
+    world.schemaDown = false;
+    assert.equal((await call(app, "GET", "/me")).status, 200);
+    assert.equal((await call(app, "GET", "/me")).status, 200);
+    assert.equal(world.schemas.length, 3, "an accepted one is not sent again");
+    assert.equal(world.schemas[2], JSON.parse(JSON.stringify(SCHEMA)));
+    assert.equal(Object.keys(world.schemas[2]!.properties as Json), ["readAll", "writeAll"]);
+  });
+
   test("the contract: defaults, limits and which addresses a send may call", () => {
     const ok = checkSpec({ url: DEST });
     assert("spec" in ok);
@@ -103,12 +126,20 @@ export default function ({ test, assert }: Tests) {
     assert("fields" in checkSpec({ url: DEST, method: "GET", body: "x" }), "a GET takes no body");
   });
 
-  test("permissions come from the role and the two flags", () => {
-    assert.equal(canOf({ role: "administrador" }), { edit: true });
-    assert.equal(canOf({ role: "funcionario", "edge-send.editAll": true }), { edit: true });
-    assert.equal(canOf({ role: "visitante", "edge-send.readAll": true }), { edit: false });
-    assert.equal(canOf({ role: "funcionario", "edge-send.readAll": "true" }), null);
-    assert.equal(canOf({ "edge-send.editAll": true }), null);
+  test("only Chancela's administrators, its root and the two props give access, and only the boolean true grants", () => {
+    const all = { edit: true }, reading = { edit: false };
+    for (const props of [{}, { readAll: false, writeAll: false }]) {
+      assert.equal([canOf({ admin: true, root: false, props }), canOf({ admin: false, root: true, props })], [all, all], "administrator or root: everything, whatever the props");
+    }
+    const props = (value: unknown) => canOf({ admin: false, root: false, props: value });
+    assert.equal(props({ writeAll: true }), all);
+    assert.equal(props({ writeAll: true, readAll: false }), all, "writeAll includes reading");
+    assert.equal(props({ readAll: true }), reading);
+    for (const none of [
+      {}, null, "writeAll", ["writeAll"], { readAll: false }, { readAll: "true" }, { writeAll: "true" }, { writeAll: 1 }, { readAll: null }, { readall: true }, { "edge-send.writeAll": true }, { "edge-send": { writeAll: true } },
+      { role: "administrador" }, { role: "admin", "edge-send.readAll": true, "edge-send.editAll": true }, { admin: true }, { root: true },
+    ]) assert.equal(props(none), null, JSON.stringify(none));
+    for (const answer of [null, {}, "admin", { admin: "true" }, { root: 1 }, { admin: 1, root: "true", props: {} }]) assert.equal(canOf(answer), null, JSON.stringify(answer));
   });
 
   scene("every route asks Chancela who is calling", async (app, world) => {
@@ -123,13 +154,35 @@ export default function ({ test, assert }: Tests) {
     }
     const made = await create(app, { id: "a" }, CAIO);
     assert.equal([made.status, made.data.created_by], [201, "servico@exemplo.com"]);
-    assert.equal((await call(app, "GET", "/me", undefined, BIA)).data, { email: "bia@exemplo.com", role: "funcionario", username: "bia", can: { edit: false } });
+    assert.equal((await call(app, "GET", "/me", undefined, BIA)).data, { email: "bia@exemplo.com", admin: false, username: "bia", can: { edit: false } });
+
+    assert.equal((await call(app, "GET", "/me")).data, { email: "ana@exemplo.com", admin: true, username: "ana", can: { edit: true } });
+    assert.equal((await call(app, "GET", "/me", undefined, ROOT)).data, { email: "root@exemplo.com", admin: true, username: "root", can: { edit: true } });
+    for (const [id, token] of [["b", ANA], ["c", ROOT]] as const) assert.equal((await create(app, { id }, token)).status, 201);
+    for (const token of [DAVI, ODD]) {
+      for (const [method, path] of [["GET", "/me"], ["GET", "/sends"], ["GET", "/sends/a"], ["GET", "/sends/a/executions"], ["POST", "/sends"], ["PATCH", "/sends/a"], ["DELETE", "/sends/a"]] as const) {
+        const denied = await call(app, method, path, method === "POST" ? { url: DEST } : method === "PATCH" ? {} : undefined, token);
+        assert.equal([denied.status, denied.data.error.code], [403, "no_access"], `${method} ${path}`);
+        assert(/readAll.*writeAll.*administrador do Chancela/.test(denied.data.error.message), "says what is missing and who grants it");
+      }
+    }
+    assert((await create(app, { id: "x" }, BIA)).data.error.message.includes("writeAll"));
 
     // The panel: the cookie from Chancela's sign-in opens the same routes, but a change must come from the app's own page.
     const cookie = { Cookie: `chancela_app_session=${COOKIE}` };
     assert.equal((await app.fetch("/sends", { headers: cookie })).status, 200);
     assert.equal((await app.fetch("/sends/a/pause", { method: "POST", headers: { ...cookie, Origin: "https://evil.example" } })).status, 403);
     assert.equal((await app.fetch("/sends/a/pause", { method: "POST", headers: cookie })).status, 200);
+    for (const Authorization of ["Basic YTpi", "Bearer cht_unknown0000000000000000000000", "Bearer x"]) {
+      assert.equal((await app.fetch("/sends", { headers: { ...cookie, Authorization } })).status, 401, "a bad Authorization is never saved by a good cookie");
+    }
+
+    // Chancela out of reach: 503, never "not signed in" nor "no permission".
+    world.chancelaDown = true;
+    assert.equal([(await call(app, "GET", "/sends")).status, (await call(app, "GET", "/sends")).data.error.code], [503, "chancela_unavailable"]);
+    assert.equal((await app.fetch("/sends", { headers: cookie })).status, 503);
+    assert.equal((await app.fetch("/", { headers: cookie })).status, 503);
+    world.chancelaDown = false;
     assert(world.chancelaCalls >= 10, "no answer from Chancela is reused");
   });
 

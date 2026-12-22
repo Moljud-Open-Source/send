@@ -500,9 +500,9 @@ call("GET", "/me").then((result) => {
   if (!result.ok) return toast(problem(result));
   me = result.data;
   document.body.classList.toggle("ro", !canEdit());
-  fill($("me"), h("span", { class: "who-name", title: me.email }, me.username), pill(me.role === "administrador" ? "Administrador" : canEdit() ? "Edita" : "Só consulta"));
+  fill($("me"), h("span", { class: "who-name", title: me.email }, me.username), pill(me.admin ? "Administrador" : canEdit() ? "Edita" : "Só consulta"));
   const banner = $("banner");
   banner.hidden = canEdit();
-  if (!canEdit()) fill(banner, h("span", null, h("b", null, "Você só consulta. "), "Para cadastrar ou alterar disparos, peça a permissão ", code("edge-send.editAll"), " a um administrador do Chancela."));
+  if (!canEdit()) fill(banner, h("span", null, h("b", null, "Você só consulta. "), "Para cadastrar ou alterar disparos, peça a permissão ", code("writeAll"), " a um administrador do Chancela."));
   route();
 });

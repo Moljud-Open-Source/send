@@ -1,0 +1,33 @@
+/* The brand of this installation: colors and fonts. Change the values; keep the names.
+   This theme is Moljud's: black, white and the Moljud orange (#FD7247), with
+   Archivo for headings, Inter for text and JetBrains Mono for numbers.
+   The fonts come from Google Fonts (the page's security policy allows only that site). */
+@import url("https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,500..800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap");
+
+:root{
+  --bg:#F4F4F2; --col:#E8E8E5; --surface:#FFFFFF; --raise:#FAFAF8;
+  --ink:#0A0A0B; --ink-2:#47474A; --ink-3:#6B6B6F; --line:#D8D8D4;
+  --accent:#FD7247; --accent-ink:#0A0A0B; --accent-soft:#FFE7DE; --late:#B53A12; --ok:#1F7A4D;
+  --hi:#0A0A0B; --hi-bg:#FD7247; --mid:#8A2E0E; --mid-bg:#FFE7DE; --lo:#47474A; --lo-bg:#E8E8E5;
+  --scrim:rgba(10,10,11,.55);
+  --f-display:"Archivo","Arial Narrow",system-ui,sans-serif;
+  --f-body:"Inter",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0A0A0B; --col:#151517; --surface:#1D1D20; --raise:#232326;
+    --ink:#F3F3F3; --ink-2:#B9B9B6; --ink-3:#8C8C89; --line:#2F2F33;
+    --accent:#FD7247; --accent-ink:#0A0A0B; --accent-soft:#3A1C12; --late:#FF8B66; --ok:#5BC48D;
+    --hi:#0A0A0B; --hi-bg:#FD7247; --mid:#FFB49A; --mid-bg:#3A1C12; --lo:#B9B9B6; --lo-bg:#2A2A2E;
+    --scrim:rgba(0,0,0,.65); color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0A0A0B; --col:#151517; --surface:#1D1D20; --raise:#232326;
+  --ink:#F3F3F3; --ink-2:#B9B9B6; --ink-3:#8C8C89; --line:#2F2F33;
+  --accent:#FD7247; --accent-ink:#0A0A0B; --accent-soft:#3A1C12; --late:#FF8B66; --ok:#5BC48D;
+  --hi:#0A0A0B; --hi-bg:#FD7247; --mid:#FFB49A; --mid-bg:#3A1C12; --lo:#B9B9B6; --lo-bg:#2A2A2E;
+  --scrim:rgba(0,0,0,.65); color-scheme:dark;
+}

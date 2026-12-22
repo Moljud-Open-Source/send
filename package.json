@@ -2,7 +2,7 @@
   "name": "edge-send",
   "version": "0.1.0",
   "private": true,
-  "description": "A TypeScript web server for Cloudflare Workers and Linux, built to be driven by AI coding agents.",
+  "description": "Moljud Edge Send: scheduled HTTPS requests with retries and recurrence, for Cloudflare Workers and Linux.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -19,7 +19,8 @@
     "deploy:check": "node redoma/cli.js deploy:check",
     "secret": "node redoma/cli.js secret",
     "restrict": "node redoma/cli.js restrict",
-    "update": "node redoma/cli.js update",
+    "update": "node edge-send/cli.js update",
+    "update-redoma": "node edge-send/cli.js update-redoma",
     "service:install": "node redoma/cli.js service:install",
     "service:remove": "node redoma/cli.js service:remove",
     "service:status": "node redoma/cli.js service:status",
