@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** The engine: the redoma/ folder of the project. `npm run update` replaces it whole. */
+/** The engine: the redoma/ folder of the project. An update (sync/redoma.ts) replaces it whole. */
 export const ENGINE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** The project: the folder that holds redoma/, sandbox/ and deps/. */
 export const ROOT = dirname(ENGINE);

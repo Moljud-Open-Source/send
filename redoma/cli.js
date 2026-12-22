@@ -19,6 +19,9 @@ process.argv.splice(2, 1);
 if (name === "build") {
   // Wrangler's build step and the project's postinstall: see build.ts.
   await import("./build.ts");
+} else if (name === "update") {
+  // Updates are the scripts in sync/ now. This is what the old `npm run update` still reaches.
+  await import("./sync/legacy.ts");
 } else if (Object.hasOwn(COMMANDS, name)) {
   await import(`./commands/${COMMANDS[name]}.ts`);
 } else {

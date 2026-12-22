@@ -1,6 +1,6 @@
 # Redoma: rules for agents
 
-This project is built with Redoma. This file belongs to the engine: `npm run update` replaces the whole `redoma/` folder, so project-specific instructions go in the root `AGENTS.md`, which is the project's.
+This project is built with Redoma. This file belongs to the engine: an update replaces the whole `redoma/` folder, so project-specific instructions go in the root `AGENTS.md`, which is the project's.
 
 A TypeScript web server for Cloudflare Workers and Linux. The app lives in a sandbox and reaches the outside world only through `deps`. The user may not be a programmer: keep changes small and explain them plainly.
 
@@ -8,7 +8,8 @@ A TypeScript web server for Cloudflare Workers and Linux. The app lives in a san
 
 - `sandbox/` is the app: `main.ts` (entry point), any modules you add, `public/` (static frontend), `*.test.ts` (tests).
 - `deps/` is the contract: types and documentation for everything the app can use. No logic.
-- `redoma/` is the engine: it implements `deps/`, runs the app and provides every `npm run` command (each one runs `node redoma/cli.js <command>`). `npm run update` replaces `redoma/` and `deps/` whole with the newest version from the template's repository.
+- `redoma/` is the engine: it implements `deps/`, runs the app and provides every `npm run` command (each one runs `node redoma/cli.js <command>`). An update replaces `redoma/` and `deps/` whole with the newest version from the template's repository.
+- `sync/` holds the update scripts, one per source (`sync/redoma.ts` updates the engine), and `sync/sources.ts`, where each one downloads from. Each script lists everything its update writes. The folder is the user's: no update overwrites it.
 
 ## Reading order
 
@@ -20,7 +21,7 @@ Open other files in `redoma/` only when those did not answer the question, and t
 
 ## Where to write
 
-Only in `sandbox/`. Never edit `redoma/` or `deps/`: they belong to the engine, and `npm run update` overwrites them, so any edit there is lost. Changes to the engine are made in the template's repository, only when the user explicitly asks. The root `README.md`, `AGENTS.md` and `CLAUDE.md` are the project's own: edit them when the user asks. `tsconfig.json` and the `scripts` and `workspaces` of `package.json` belong to the engine, and an update rewrites them. `wrangler.jsonc` is generated: when `npm run test` updates it, commit it too.
+Only in `sandbox/`. Never edit `redoma/` or `deps/`: they belong to the engine, and an update overwrites them, so any edit there is lost. Never edit `sync/` either unless the user asks: it decides what an update overwrites and where it downloads code from. Changes to the engine are made in the template's repository, only when the user explicitly asks. The root `README.md`, `AGENTS.md` and `CLAUDE.md` are the project's own: edit them when the user asks. `tsconfig.json` and the `scripts` and `workspaces` of `package.json` belong to the engine, and an update rewrites them (`sync/redoma.ts` says exactly what). `wrangler.jsonc` is generated: when `npm run test` updates it, commit it too.
 
 ## Secrets: always ask, never assume
 
@@ -36,7 +37,7 @@ Do not run or suggest a CLI login on your own. Why: beginners get lost when keys
 
 - Run `npm run test` before reporting work as done.
 - Deploy only when asked. For Git-connected users a push is a deploy.
-- Never run `npm run update`. It is the user's call.
+- Never run a script in `sync/` (`node sync/redoma.ts` and the like). Updating is the user's call.
 
 ## Restrict mode
 
@@ -44,4 +45,4 @@ If a gate blocks something (an import, a global, an edit outside `sandbox/`), te
 
 ## Working on the engine itself
 
-Only when the user explicitly asks, and only in the template's repository. `deps/` is the contract: keep it backwards compatible unless the user asks otherwise. Before reporting engine work as done, run `npm run check -w redoma` and `npm run selftest -w redoma`. Every push to the template's main branch reaches every project on its next `npm run update`.
+Only when the user explicitly asks, and only in the template's repository. `deps/` is the contract: keep it backwards compatible unless the user asks otherwise. Before reporting engine work as done, run `npm run check -w redoma` and `npm run selftest -w redoma`. Every push to the template's main branch reaches every project on its next update.

@@ -1,6 +1,6 @@
 // Giving the project its name. The name is stored in package.json and repeated
 // in the Worker config and package-lock.json. `npm run rename` changes it;
-// `npm run update` re-applies it to the fresh copies of those files.
+// an update (sync/) re-applies it to the fresh copies of those files.
 //
 // README.md and AGENTS.md belong to the project. The only time they are written
 // here is the first rename, while they are still the template's own: README.md

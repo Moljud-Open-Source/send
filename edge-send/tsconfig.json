@@ -1,7 +1,0 @@
-{
-  "extends": "../redoma/tsconfig.app.json",
-  "compilerOptions": {
-    "types": ["node"]
-  },
-  "include": ["*.ts"]
-}

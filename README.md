@@ -113,23 +113,31 @@ npm run dev
 New versions of Edge Send are published in [its repository](https://github.com/Moljud-Open-Source/send). On a computer, in your repository's folder, with everything committed:
 
 ```bash
-npm run update
+node sync/send.ts
 ```
 
-It downloads the newest Edge Send, lists what will change, asks you to confirm, applies it and checks that the app still passes. Then commit and push; if you publish through Git, the push publishes the new version.
+It downloads the newest Edge Send, lists every file that will change, asks you to confirm, applies it and checks that the app still passes. Then commit and push; if you publish through Git, the push publishes the new version. To have the update commit for you when the checks pass:
 
-- **Kept:** your brand in `sandbox/public/label/` (when a new version adds a file there, it is only added if you do not have it), the project's name and settings in `package.json`, `wrangler.jsonc`, and your settings in Cloudflare.
-- **Replaced:** everything else that comes from Edge Send: `sandbox/`, `deps/`, `redoma/` (the engine), `edge-send/`, `docs/` and the root files such as this README. To protect a file or folder anyway, list it in `package.json`: `"edge-send": { "keep": ["README.md"] }`.
-- **Where from:** Edge Send's main branch. To follow another repository, branch, tag or commit, set it in `package.json`: `"edge-send": { "updateFrom": "https://github.com/Moljud-Open-Source/send.git#COMMIT" }`.
-- **Undo, before committing:** `git checkout HEAD -- . && git clean -fdq -- sandbox deps redoma edge-send docs && npm install`.
+```bash
+node sync/send.ts --commit
+```
 
-Each Edge Send version brings the version of [Redoma](https://github.com/Moljud-Open-Source/Redoma), the engine it runs on, that it was tested with. To move only the engine to the newest Redoma there is a separate command, `npm run update-redoma`; it is mainly for whoever maintains Edge Send.
+`sync/send.ts` is a short file in your copy, and it is the complete list of what the update writes. Open it to see what an update touches, and edit it to change that:
+
+- **Kept:** your brand in `sandbox/public/label/` (when a new version adds a file there, it is only added if you do not have it), everything in `sync/`, the project's name and settings in `package.json`, `wrangler.jsonc`, and your settings in Cloudflare.
+- **Replaced:** what the script lists under `replace`: the app, the engine (`redoma/`, `deps/`), the docs and the root files such as this README. A change you made there is overwritten. To protect a file or folder, add it to `never` in the script.
+- **Where from:** Edge Send's main branch. To follow another repository, branch, tag or commit, edit the address in `sync/sources.ts`.
+- **Undo, before committing:** `git checkout HEAD -- . && git clean -fdq && npm install`.
+
+Each Edge Send version brings the version of [Redoma](https://github.com/Moljud-Open-Source/Redoma), the engine it runs on, that it was tested with. To move only the engine to the newest Redoma there is a separate script, `node sync/redoma.ts`; it is mainly for whoever maintains Edge Send.
+
+**A copy that still has `npm run update`** runs it one last time. It brings this version, moves the copy to `sync/` and removes the old command. If you had `edge-send.keep` in `package.json`, add those paths to `never` in `sync/send.ts`.
 
 ## Where things are
 
 `sandbox/` is the app. `main.ts` connects everything. `validate.ts` is the contract of a send. `store.ts` is where it lives (the database of each send, and the index). `runner.ts` is what happens when the alarm rings: deliver, try again, repeat. `routes.ts` is the API of the sends and `credentials.ts` the one of the credentials, with the swap of `{{NAME}}`. `chancela.ts` is the only file that talks to Chancela, and `auth.ts` finds out who makes each request. `label.ts` reads the brand from `public/label/`. `pages.ts` serves the pages, and `public/assets/` has the panel's scripts and style. `app.test.ts` holds the tests.
 
-`edge-send/` holds the update commands. `deps/` and `redoma/` are the [Redoma](https://github.com/Moljud-Open-Source/Redoma) engine.
+`sync/` holds the update scripts. `deps/` and `redoma/` are the [Redoma](https://github.com/Moljud-Open-Source/Redoma) engine.
 
 ## License
 

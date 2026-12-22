@@ -3,5 +3,5 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "include": ["*.ts", "commands", "tools", "selftest/run.ts", "../deps"]
+  "include": ["*.ts", "commands", "tools", "sync", "../sync", "selftest/run.ts", "../deps"]
 }

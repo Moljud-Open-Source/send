@@ -16,8 +16,8 @@ The manual for the commands of [Redoma](https://github.com/Moljud-Open-Source/Re
 A project has three folders:
 
 - `sandbox/` is your app, and the only place an agent writes by default. `main.ts` is the entry point, `public/` holds the static frontend (plain HTML, CSS and JavaScript), and tests sit next to the code as `*.test.ts`. Nothing ever overwrites it.
-- `deps/` is the contract: type declarations with documentation and examples for everything the app can use. There is no `docs/` folder; these files are the docs. It belongs to Redoma: `npm run update` replaces it.
-- `redoma/` is the engine: the code behind every `npm run` command (`cli.js` and `commands/`), the checks and the local runtime (`tools/`), the Worker that Cloudflare runs (`worker/`), its own test (`selftest/`) and this manual. It belongs to Redoma: `npm run update` replaces it whole. You should never need to open it.
+- `deps/` is the contract: type declarations with documentation and examples for everything the app can use. There is no `docs/` folder; these files are the docs. It belongs to Redoma: an update (`node sync/redoma.ts`) replaces it.
+- `redoma/` is the engine: the code behind every `npm run` command (`cli.js` and `commands/`), the checks and the local runtime (`tools/`), the Worker that Cloudflare runs (`worker/`), its own test (`selftest/`) and this manual. It belongs to Redoma: an update replaces it whole. You should never need to open it.
 
 And a few files at the root:
 
@@ -125,26 +125,49 @@ npm run secret remove NAME
 ### 7. Update the engine
 
 ```bash
-npm run update
+node sync/redoma.ts
 ```
 
-It downloads the newest Redoma from the template's repository with git, shows which files change, asks you to confirm, and then replaces the `redoma/` and `deps/` folders whole with the new ones. Anything changed by hand inside those two folders is overwritten. Then the new engine finishes the job: it brings `tsconfig.json` and the `npm run` scripts in line, runs `npm install` for its dependencies, and tells you whether your app still passes. It never touches `sandbox/`, or your `README.md`, `AGENTS.md` and `CLAUDE.md`. It refuses to run while the files it writes have uncommitted changes, so git can always undo it. Commit everything afterwards. Run it yourself; agents are told not to.
+Updates are short scripts in the `sync/` folder of your project, one per source. `sync/redoma.ts` is the engine's, and it is the complete list of what the update writes:
 
-It downloads from `https://github.com/Moljud-Open-Source/Redoma.git#main`. To update from a fork or to a specific commit or tag, set the address in `package.json`:
+| In the script | What it means |
+|---|---|
+| `replace` | Files and folders that become exactly the source's. Anything you changed inside them is overwritten, and files the source no longer has are deleted. |
+| `addOnly` | Only files that are missing are created. Nothing is overwritten or deleted. |
+| `takeFields` | A JSON file that stays yours, except the named fields, which come from the source. |
+| `keepFields` | A JSON file that comes from the source, except the named fields, which stay yours. |
+| `never` | Never touched, even inside a `replace` folder. `sync/` itself is always here. |
+| `after` | Commands run once the files are written. |
 
-```json
-"redoma": { "restrict": false, "updateFrom": "https://github.com/OWNER/REPOSITORY.git#BRANCH-TAG-OR-COMMIT" }
+It refuses to run while anything is uncommitted, so git can always undo it. It downloads the source with git, shows every file that changes, and asks you to confirm. Then the new engine finishes the job, the same way for every script (`redoma/sync/finish.ts`): `npm install`, your project's name back in `package-lock.json` and `wrangler.jsonc`, the restrict lock refreshed if it is on, and `npm run test`. Run it yourself; agents are told not to.
+
+```bash
+node sync/redoma.ts --commit
 ```
+
+With `--commit`, an update whose checks pass is committed as one commit, which `git revert HEAD` undoes. Without it, review with `git status` and commit yourself.
+
+`sync/` is yours: no update overwrites it. To leave a path alone, add it to `never`. Where each update downloads from is in `sync/sources.ts`: a git address and, after `#`, a branch, tag or commit.
+
+```ts
+export const REDOMA = "https://github.com/OWNER/REPOSITORY.git#BRANCH-TAG-OR-COMMIT";
+```
+
+When a new version of the source changes its own copy of the script, the update shows you the difference and keeps using yours.
 
 To undo an update before committing it:
 
 ```bash
-git checkout HEAD -- redoma deps package.json package-lock.json tsconfig.json wrangler.jsonc && git clean -fdq -- redoma deps && npm install
+git checkout HEAD -- . && git clean -fdq && npm install
 ```
 
-#### Moving from the old layout
+#### Moving from `npm run update`
 
-Projects created before this layout have no `redoma/` folder: their engine was the npm package `redoma-engine`, installed from the `engine` branch, and the rules for agents were in `.agents/redoma.md`. `npm run update` there still installs from the old branch, so move once by hand. Commit your work first, then in the project's folder:
+A project that still has `npm run update` runs it one last time. It brings this engine, which writes `sync/sources.ts` and `sync/redoma.ts` (carrying over `redoma.updateFrom` from `package.json`) and removes the `update` script.
+
+#### Moving from the layout without `redoma/`
+
+Projects created before this layout have no `redoma/` folder: their engine was the npm package `redoma-engine`, installed from the `engine` branch, and the rules for agents were in `.agents/redoma.md`. Its `npm run update` still installs from the old branch, so move once by hand. Commit your work first, then in the project's folder:
 
 ```bash
 git clone --depth 1 https://github.com/Moljud-Open-Source/Redoma.git ../redoma-new
@@ -158,7 +181,7 @@ rm -rf redoma deps && cp -r ../redoma-new/redoma ../redoma-new/deps . && rm -rf 
 node redoma/cli.js update finish
 ```
 
-The last command removes the `redoma-engine` dependency, adds the `redoma/` workspace and the new scripts to `package.json`, rewrites `tsconfig.json`, deletes `.agents/redoma.md`, changes the path to the rules in your `AGENTS.md` and `CLAUDE.md` (and nothing else in them), runs `npm install` and checks your app. If you run the Linux service, install it again (`npm run service:install`) so it starts the engine from its new place. Commit everything.
+The last command removes the `redoma-engine` dependency, adds the `redoma/` workspace and the new scripts to `package.json`, rewrites `tsconfig.json`, writes `sync/`, deletes `.agents/redoma.md`, changes the path to the rules in your `AGENTS.md` and `CLAUDE.md` (and nothing else in them), runs `npm install` and checks your app. If you run the Linux service, install it again (`npm run service:install`) so it starts the engine from its new place. Commit everything.
 
 ### 8. Run it on your own Linux server
 
@@ -220,7 +243,7 @@ With the lock on:
 
 1. **Imports.** `dev`, `test`, `deploy`, Cloudflare's builds and the Linux service refuse sandbox code that imports anything other than files in `sandbox/` and `deps/`. Dynamic `import()`, `require`, `eval`, `new Function`, `.constructor` tricks and `globalThis`/`self` are refused too.
 2. **Globals.** Every global the sandbox touches is checked against the list in `deps/globals.ts`. There is no `fetch`, no `process`, no bindings: only the JavaScript language, that list, and `deps`.
-3. **The agent.** Claude Code is denied edits to `redoma/` (the engine), `node_modules/`, `deps/`, the root configuration, its own settings and the lock itself, and denied running the `restrict`, `secret` and `update` commands.
+3. **The agent.** Claude Code is denied edits to `redoma/` (the engine), `node_modules/`, `deps/`, the root configuration, the update scripts in `sync/`, its own settings and the lock itself, and denied running the `restrict` and `secret` commands and the scripts in `sync/`.
 
 `restrict off` asks for confirmation at a terminal, so an agent cannot switch it off. `restrict status` also tells you if a protected file changed since you locked, the installed engine included. The fingerprints are kept in `restrict.lock.json`; commit it.
 
@@ -254,7 +277,7 @@ Be clear about what this is: **a strong guardrail, not a security boundary.** An
 | `npm run secret list` | Show secret names. Never values. |
 | `npm run secret remove NAME` | Delete a secret. |
 | `npm run restrict on` / `off` / `status` | Lock the app into `sandbox/`, unlock it, or inspect the lock. |
-| `npm run update` | Replace `redoma/` and `deps/` with the newest version and check the app against it. |
+| `node sync/redoma.ts` | Replace `redoma/` and `deps/` with the newest version and check the app against it. Add `--commit` to commit the result. |
 | `npm run service:install [PORT or FROM:TO]` | Install the app as a systemd service (default port 3000). |
 | `npm run service:remove` | Remove the service. |
 | `npm run service:status` | Show whether it runs, its port and recent log lines. |
@@ -278,11 +301,11 @@ cd Redoma && npm install
 ```
 
 - Everything is TypeScript with erasable syntax only, run by Node directly: there is no build step. The one exception is `cli.js`, plain JavaScript so that an old Node gets a clear message instead of a crash.
-- `commands/` holds one file per `npm run` command, `tools/` what they share (checks, local runtime, Linux service, update). `worker/` is bundled by Wrangler; it imports the project's app as `redoma:app`, a name the generated `wrangler.jsonc` maps to `sandbox/main.ts`.
+- `commands/` holds one file per `npm run` command, `tools/` what they share (checks, local runtime, Linux service), `sync/` the code behind the update scripts. `worker/` is bundled by Wrangler; it imports the project's app as `redoma:app`, a name the generated `wrangler.jsonc` maps to `sandbox/main.ts`.
 - `deps/` at the root is the contract the engine implements. Keep it backwards compatible.
 - `npm run check -w redoma` type-checks the engine. `npm run selftest -w redoma` builds a throwaway project with a copy of `redoma/` and a fixture app that uses every capability, and drives every command there. Run both before pushing.
 
-Every push to `main` is a new engine for every project that runs `npm run update`.
+Every push to `main` is a new engine for every project that runs `node sync/redoma.ts`.
 
 ## License
 

@@ -16,11 +16,13 @@ This project is built with Redoma. Its rules for agents are in `redoma/AGENTS.md
 
 ## Updates
 
-Organizations copy Edge Send, put their brand in the label folder and publish it. `edge-send/` holds the commands that bring new versions to those copies. They run under Node, not in the sandbox; check their types with `npx tsc -p edge-send/tsconfig.json`.
+Organizations copy Edge Send, put their brand in the label folder and publish it. The scripts in `sync/` bring new versions to those copies. They run under Node, not in the sandbox; `npm run check -w redoma` checks their types.
 
-- `npm run update` updates Edge Send, from `package.json` → `edge-send.updateFrom` or, by default, `https://github.com/Moljud-Open-Source/send.git#main`. It never overwrites the label folder; it overwrites everything else that comes from Edge Send, this file included, unless the path is listed in `package.json` → `edge-send.keep`. Say so when a user of a copy asks for a change outside the label folder.
-- `npm run update-redoma` updates only the Redoma engine (`redoma/` and `deps/`).
-- Never run either of them. They are the user's call.
+- `node sync/send.ts` updates Edge Send, from the address in `sync/sources.ts` (by default `https://github.com/Moljud-Open-Source/send.git#main`). The script lists everything it writes: it never overwrites the label folder or `sync/`, and it overwrites everything else that comes from Edge Send, this file included, unless the path is in the script's `never` list. Say so when a user of a copy asks for a change outside the label folder.
+- `node sync/redoma.ts` updates only the Redoma engine (`redoma/` and `deps/`).
+- `sync/` belongs to each copy: an update never overwrites it. A change made to these scripts here reaches a copy only as a difference the update shows.
+- `edge-send/cli.js` only lets a copy's last `npm run update` finish. Remove the folder in the version after this one.
+- Never run either script. They are the user's call.
 
 ## Never commit secrets or personal data
 

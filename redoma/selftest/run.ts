@@ -7,13 +7,14 @@
 // with a fixture app that uses every capability (selftest/sandbox). Then it
 // drives the real commands there: the test runner, the Linux runner behind its
 // front door, a restart, Wrangler's own dev and deploy steps, the restrict
-// gates and `npm run update` from a local copy of the repository.
+// gates and an update (sync/) from a local copy of the repository.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { STARTER } from "../sync/starter.ts";
 import { PROJECT_TSCONFIG, projectScripts } from "../tools/project.ts";
 
 /** redoma/ in the repository this runs from, and the repository itself (for deps/ and node_modules/). */
@@ -169,18 +170,82 @@ try {
   rmSync(join(engine, "tampered.ts"));
   expect(command(cli("restrict", "status")).code === 0, "restrict status is clean again once the engine is restored");
 
-  console.log("5. update");
-  const git = (...args: string[]) => spawnSync("git", args, { cwd: project, encoding: "utf8" });
-  expect(/needs this folder to be a git repository/.test(command(cli("update")).output), "update refuses outside a git repository");
-  git("init", "-q");
+  console.log("5. update (sync/)");
+  for (const [path, content] of Object.entries(STARTER)) {
+    expect(existsSync(join(REPOSITORY, path)) && readFileSync(join(REPOSITORY, path), "utf8") === content, `${path} of the template is the one new projects start with`);
+    mkdirSync(dirname(join(project, path)), { recursive: true });
+    writeFileSync(join(project, path), content);
+  }
+  const git = (cwd: string, ...args: string[]) => spawnSync("git", ["-c", "user.name=selftest", "-c", "user.email=selftest@example.com", ...args], { cwd, encoding: "utf8" });
+  const sync = ["sync/redoma.ts"];
+  expect(/needs this folder to be a git repository/.test(command(sync).output), "an update refuses outside a git repository");
+  git(project, "init", "-q");
   writeFileSync(join(project, ".gitignore"), "node_modules\n.wrangler/\n.data*/\n.dev.vars\n");
-  git("add", "-A");
-  git("-c", "user.name=selftest", "-c", "user.email=selftest@example.com", "commit", "-qm", "selftest");
+  writeFileSync(join(project, "sandbox/public/brand.txt"), "mine\n");
+  git(project, "add", "-A");
+  git(project, "commit", "-qm", "selftest");
   writeFileSync(join(project, "deps/extra.ts"), "export type Extra = string;\n");
-  const dirtyUpdate = command(cli("update"));
-  expect(dirtyUpdate.code !== 0 && /deps\/extra\.ts/.test(dirtyUpdate.output), "update refuses while deps/ has uncommitted changes", dirtyUpdate.output);
+  const dirtyUpdate = command(sync);
+  expect(dirtyUpdate.code !== 0 && /deps\/extra\.ts/.test(dirtyUpdate.output), "an update refuses while there are uncommitted changes", dirtyUpdate.output);
   rmSync(join(project, "deps/extra.ts"));
-  expect(/needs a person at a terminal/.test(command(cli("update")).output), "update refuses without a terminal");
+  expect(/needs a person at a terminal/.test(command(sync).output), "an update refuses without a terminal");
+  expect(/Unknown option "--yes"/.test(command([...sync, "--yes"]).output), "an update refuses options it does not know");
+  expect(/now a script in sync/.test(command(cli("update")).output), "the old `update` command points to sync/");
+
+  // A source to update from: a copy of the project with one change of every kind.
+  const source = mkdtempSync(join(tmpdir(), "redoma-selftest-source-"));
+  try {
+    cpSync(project, source, { recursive: true, filter: (path) => !/node_modules|\.git$|\.wrangler|\.data/.test(path.slice(project.length)) });
+    writeFileSync(join(source, "deps/added.ts"), "export type Added = string;\n");
+    rmSync(join(source, "deps/cron.ts"));
+    writeFileSync(join(source, "sandbox/main.ts"), "// theirs\n");
+    writeFileSync(join(source, "sandbox/public/brand.txt"), "theirs\n");
+    writeFileSync(join(source, "sandbox/public/new.txt"), "theirs\n");
+    writeFileSync(join(source, "sync/redoma.ts"), "// theirs\n");
+    writeFileSync(join(source, "package.json"), `${JSON.stringify({ name: "theirs", version: "9.9.9", scripts: { added: "x", test: "theirs" }, workspaces: ["redoma", "more"], redoma: { restrict: false, extra: 1 } }, null, 2)}\n`);
+    writeFileSync(join(source, "package-lock.json"), `${JSON.stringify({ name: "theirs", packages: { "": { name: "theirs" } } }, null, 2)}\n`);
+    git(source, "init", "-q");
+    git(source, "add", "-A");
+    git(source, "commit", "-qm", "source");
+
+    // plan() and apply() are what `update()` runs between its questions.
+    const drive = (options: object, write = false) => {
+      const code = `const { plan, apply } = await import(${JSON.stringify(join(engine, "sync/update.ts"))}); const planned = plan(${JSON.stringify({ name: "Test", source, ...options })}, ${JSON.stringify(source)}, "sync/redoma.ts"); if (${write}) apply(planned); console.log(JSON.stringify({ lines: planned.lines, diff: planned.scriptDiff }));`;
+      const ran = command(["--input-type=module", "-e", code]);
+      try {
+        return JSON.parse(ran.output) as { lines: string[]; diff: string };
+      } catch {
+        return { lines: [ran.output], diff: "" };
+      }
+    };
+    const read = (path: string) => readFileSync(join(project, path), "utf8");
+    const packageJson = () => JSON.parse(read("package.json")) as { name: string; version?: string; scripts: Record<string, string>; workspaces: string[]; redoma: Record<string, unknown> };
+
+    const engineOnly = drive({ replace: ["redoma", "deps"], takeFields: { "package.json": ["scripts", "workspaces"] }, never: ["sandbox"] });
+    expect(engineOnly.lines.join() === "A deps/added.ts,D deps/cron.ts,M package.json", "the plan lists every file an update changes, and only those", engineOnly.lines.join());
+    expect(/theirs/.test(engineOnly.diff), "the plan shows how the source's copy of the script differs", engineOnly.diff);
+
+    drive({ replace: ["redoma", "deps"], takeFields: { "package.json": ["scripts", "workspaces"] }, never: ["sandbox"] }, true);
+    expect(existsSync(join(project, "deps/added.ts")) && !existsSync(join(project, "deps/cron.ts")), "replace adds and deletes files to match the source");
+    expect(read("sandbox/main.ts") !== "// theirs\n" && read("sync/redoma.ts") === STARTER["sync/redoma.ts"], "never and sync/ are left alone");
+    let pkg = packageJson();
+    expect(pkg.name === "redoma-selftest" && pkg.scripts.added === "x" && pkg.scripts.test === "theirs" && pkg.scripts.dev === projectScripts().dev && pkg.workspaces.join() === "redoma,more", "takeFields brings only the named fields, and keeps what only this project has in them", JSON.stringify(pkg));
+    git(project, "checkout", "-q", "HEAD", "--", ".");
+    git(project, "clean", "-fdq");
+
+    const product = { replace: ["sandbox", "package-lock.json"], addOnly: ["sandbox/public"], keepFields: { "package.json": ["name", "redoma"] } };
+    const whole = drive(product, true);
+    expect(whole.lines.includes("M sandbox/main.ts") && whole.lines.includes("A sandbox/public/new.txt") && !whole.lines.some((line) => line.includes("brand.txt")), "addOnly creates what is missing and overwrites nothing", whole.lines.join());
+    expect(read("sandbox/public/brand.txt") === "mine\n" && read("sandbox/main.ts") === "// theirs\n", "the files on disk match the plan");
+    pkg = packageJson();
+    expect(pkg.name === "redoma-selftest" && pkg.version === "9.9.9" && pkg.redoma.restrict === true && pkg.redoma.extra === 1 && pkg.scripts.test === "theirs", "keepFields takes the file from the source and keeps the named fields", JSON.stringify(pkg));
+    expect(JSON.parse(read("package-lock.json")).packages[""].name === "redoma-selftest", "a lock that comes from the source gets this project's name");
+    expect(drive(product).lines.length === 0, "a second update finds nothing to change");
+    git(project, "checkout", "-q", "HEAD", "--", ".");
+    git(project, "clean", "-fdq");
+  } finally {
+    rmSync(source, { recursive: true, force: true });
+  }
 } catch (error) {
   failures.push(String(error));
   console.error(error);

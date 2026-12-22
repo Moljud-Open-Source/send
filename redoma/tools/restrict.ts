@@ -4,7 +4,7 @@
 // writes Claude Code deny rules to .claude/settings.json and records a
 // fingerprint of every protected file in restrict.lock.json, so
 // `npm run restrict status` can tell when one of them changed. The engine
-// itself (redoma/) is one of them.
+// itself (redoma/) is one of them, and so are the update scripts in sync/.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -14,8 +14,8 @@ import { readPackage, writePackage } from "./project.ts";
 export const CLAUDE_SETTINGS = join(ROOT, ".claude", "settings.json");
 export const RECORD = join(ROOT, "restrict.lock.json");
 
-/** The engine and the contract. A node_modules folder npm may make inside redoma/ is not fingerprinted. */
-const PROTECTED_FOLDERS = [rel(ENGINE), "deps"];
+/** The engine, the contract and the update scripts. A node_modules folder npm may make inside redoma/ is not fingerprinted. */
+const PROTECTED_FOLDERS = [rel(ENGINE), "deps", "sync"];
 const PROTECTED_FILES = ["package.json", "package-lock.json", "tsconfig.json", "wrangler.jsonc", ".gitignore"];
 /**
  * Rules earlier versions wrote, taken out wherever they are found: AGENTS.md and CLAUDE.md are the
@@ -37,6 +37,7 @@ export const DENY_RULES = [
   "Edit(/node_modules/**)",
   `Edit(/${rel(ENGINE)}/**)`,
   "Edit(/deps/**)",
+  "Edit(/sync/**)",
   ...PROTECTED_FILES.map((file) => `Edit(/${file})`),
   "Edit(/restrict.lock.json)",
   "Edit(/.claude/**)",
@@ -46,6 +47,8 @@ export const DENY_RULES = [
     `Bash(npm run ${command} *)`,
     `Bash(node ${rel(CLI)} ${command} *)`,
   ]),
+  // The update scripts: sync/redoma.ts and the like.
+  "Bash(node sync/*)",
 ];
 
 interface Settings {
