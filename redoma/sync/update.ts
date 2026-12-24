@@ -7,7 +7,8 @@
 //
 // Step one runs here, in the engine the project has today: refuse to run over
 // uncommitted work, download one commit of the source, show every file that
-// changes, ask, write. Step two (finish.ts) runs from the copy that was just
+// changes, ask, write. Inside a GitHub Actions run (action.ts) the script gets
+// --ci and does not ask: the request that started the run is the confirmation. Step two (finish.ts) runs from the copy that was just
 // written, so a new version decides how its own update ends.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
@@ -207,8 +208,13 @@ export async function update(sync: Sync): Promise<void> {
   const script = clean(relative(ROOT, process.argv[1] ?? ""));
   const how = `node ${script || "sync/<script>.ts"}`;
   const flags = process.argv.slice(2);
-  const unknown = flags.find((flag) => flag !== "--commit");
+  const unknown = flags.find((flag) => flag !== "--commit" && flag !== "--ci");
   if (unknown) fail(`Unknown option "${unknown}".`, `Run \`${how}\`, or \`${how} --commit\` to also commit the update when the app passes.`);
+  // In a GitHub Actions run nobody is there to confirm: whoever started the run already did.
+  const unattended = flags.includes("--ci");
+  if (unattended && process.env.GITHUB_ACTIONS !== "true") {
+    fail("--ci only works inside a GitHub Actions run (.github/workflows/sync.yml).", `On your computer, run \`${how}\` and confirm the update yourself.`);
+  }
 
   const status = run("git", ["status", "--porcelain"]);
   if (status.code !== 0) fail("An update needs this folder to be a git repository: git is what lets you review and undo the update.", "Run `git init`, commit your work, then try again.");
@@ -219,7 +225,7 @@ export async function update(sync: Sync): Promise<void> {
     process.stderr.write(`→ Commit them (or discard them), then run \`${how}\` again.\n`);
     process.exit(1);
   }
-  requireTerminal(`Updating ${sync.name}`, "it overwrites files of the project, so a person has to confirm it.");
+  if (!unattended) requireTerminal(`Updating ${sync.name}`, "it overwrites files of the project, so a person has to confirm it.");
 
   say(`Downloading ${sync.name}...`);
   const fetched = download(sync);
@@ -241,7 +247,7 @@ export async function update(sync: Sync): Promise<void> {
   if (planned.scriptDiff) {
     say(`\n${script} is yours and is not updated. The source's copy differs from it (- yours, + the source's):\n${planned.scriptDiff}\n`);
   }
-  if (!(await confirmByTyping("Apply the update?", "update"))) {
+  if (!unattended && !(await confirmByTyping("Apply the update?", "update"))) {
     cleanUp();
     fail("Cancelled. Nothing was changed.");
   }

@@ -18,6 +18,8 @@ await update({
   version: "redoma/package.json",
   // Become exactly the source's. Anything you changed inside them is overwritten.
   replace: ["redoma", "deps", "tsconfig.json"],
+  // Only created when missing: the workflow that runs the updates on GitHub.
+  addOnly: [".github/workflows/sync.yml"],
   // package.json stays yours, except these fields, which come from the source.
   takeFields: { "package.json": ["workspaces"] },
   // Never touched, whatever the lists above say.

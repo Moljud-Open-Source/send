@@ -37,7 +37,7 @@ Do not run or suggest a CLI login on your own. Why: beginners get lost when keys
 
 - Run `npm run test` before reporting work as done.
 - Deploy only when asked. For Git-connected users a push is a deploy.
-- Never run a script in `sync/` (`node sync/redoma.ts` and the like). Updating is the user's call.
+- Never run a script in `sync/` (`node sync/redoma.ts` and the like). Updating is the user's call. The same goes for starting the Sync workflow (`.github/workflows/sync.yml`), which runs those scripts on GitHub.
 
 ## Restrict mode
 

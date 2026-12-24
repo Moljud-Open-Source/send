@@ -155,6 +155,25 @@ export const REDOMA = "https://github.com/OWNER/REPOSITORY.git#BRANCH-TAG-OR-COM
 
 When a new version of the source changes its own copy of the script, the update shows you the difference and keeps using yours.
 
+#### Updating on GitHub
+
+`.github/workflows/sync.yml` runs the scripts of `sync/` in GitHub Actions, so a web request can update a project. It starts from the **Actions** tab (**Sync** → **Run workflow**) or from a `repository_dispatch` request, sent with a token that has **Contents: Read and write** on the repository:
+
+```bash
+curl -X POST https://api.github.com/repos/OWNER/REPOSITORY/dispatches \
+  -H "Authorization: Bearer TOKEN" -H "Accept: application/vnd.github+json" \
+  -d '{"event_type":"sync","client_payload":{"script":"redoma","pull_request":false}}'
+```
+
+| In `client_payload` | What it means |
+|---|---|
+| `script` | The script of `sync/` to run, without `.ts`. `"all"` runs every one, `sync/redoma.ts` last. Left out: every script except `sync/redoma.ts`, or `sync/redoma.ts` when it is the only one. A copy of a product follows the product, which brings the engine it was tested with. |
+| `pull_request` | `true` pushes the update to the branch `sync/update` and opens a pull request, instead of committing to the default branch. The repository has to allow it: **Settings** → **Actions** → **General** → **Allow GitHub Actions to create and approve pull requests**. |
+
+The workflow runs `redoma/sync/action.ts`, which runs each script with `--ci --commit`: the script does not ask for confirmation, because the request that started the run is the confirmation, and it commits only when `npm run test` passes. A script that fails stops the run and nothing is pushed. `--ci` is refused outside GitHub Actions. The run's summary lists what was updated.
+
+The workflow file is the project's, like `sync/`: `sync/redoma.ts` only creates it when it is missing (`addOnly`). GitHub does not let a workflow push changes to workflow files, so keep `.github/workflows` out of `replace`. A fork has workflows turned off until its owner enables them in the **Actions** tab. Whoever holds a token for several copies updates them all by sending the same request to each one.
+
 To undo an update before committing it:
 
 ```bash
@@ -277,7 +296,7 @@ Be clear about what this is: **a strong guardrail, not a security boundary.** An
 | `npm run secret list` | Show secret names. Never values. |
 | `npm run secret remove NAME` | Delete a secret. |
 | `npm run restrict on` / `off` / `status` | Lock the app into `sandbox/`, unlock it, or inspect the lock. |
-| `node sync/redoma.ts` | Replace `redoma/` and `deps/` with the newest version and check the app against it. Add `--commit` to commit the result. |
+| `node sync/redoma.ts` | Replace `redoma/` and `deps/` with the newest version and check the app against it. Add `--commit` to commit the result. The **Sync** workflow runs it on GitHub. |
 | `npm run service:install [PORT or FROM:TO]` | Install the app as a systemd service (default port 3000). |
 | `npm run service:remove` | Remove the service. |
 | `npm run service:status` | Show whether it runs, its port and recent log lines. |

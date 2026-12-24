@@ -1,0 +1,77 @@
+# Runs the update scripts of sync/ on GitHub, so a copy of this repository
+# can be updated by a web request instead of a person at a terminal.
+#
+# Start it from the Actions tab ("Run workflow"), or with a request:
+#
+#   curl -X POST https://api.github.com/repos/OWNER/REPOSITORY/dispatches \
+#     -H "Authorization: Bearer TOKEN" -H "Accept: application/vnd.github+json" \
+#     -d '{"event_type":"sync"}'
+#
+# TOKEN is a fine-grained token with "Contents: read and write" on this
+# repository only. To choose the script or to get a pull request instead of a
+# commit, send: {"event_type":"sync","client_payload":{"script":"redoma","pull_request":true}}
+#
+# What it runs is redoma/sync/action.ts: each script updates, runs
+# `npm run test`, and commits only when the app passes. A failed update pushes
+# nothing. This file is yours: no update overwrites it.
+name: Sync
+
+on:
+  repository_dispatch:
+    types: [sync]
+  workflow_dispatch:
+    inputs:
+      script:
+        description: 'Script of sync/ to run, without ".ts" ("all" for every one). Empty: the default.'
+        required: false
+        default: ""
+      pull_request:
+        description: Open a pull request instead of committing to this branch.
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SYNC_SCRIPT: ${{ github.event.client_payload.script || inputs.script }}
+      AS_PULL_REQUEST: ${{ github.event.client_payload.pull_request || inputs.pull_request }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check that this copy can update on GitHub
+        run: |
+          if [ ! -f redoma/sync/action.ts ]; then
+            echo "::error::This copy's engine is older than updates on GitHub. Run the update once on your computer (for example: node sync/redoma.ts --commit), push, and try again."
+            exit 1
+          fi
+      - run: npm ci --no-audit --no-fund
+      - name: Update
+        id: update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node redoma/sync/action.ts
+      - name: Push the update
+        if: steps.update.outputs.changed == 'true' && env.AS_PULL_REQUEST != 'true'
+        run: git push origin "HEAD:${GITHUB_REF_NAME}"
+      - name: Open a pull request with the update
+        if: steps.update.outputs.changed == 'true' && env.AS_PULL_REQUEST == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push --force origin HEAD:refs/heads/sync/update
+          if [ -z "$(gh pr list --head sync/update --state open --json number --jq '.[].number')" ]; then
+            gh pr create --head sync/update --base "${GITHUB_REF_NAME}" --title "$(git log -1 --format=%s)" --body "Opened by the Sync workflow. The app's checks (npm run test) passed with this update."
+          fi

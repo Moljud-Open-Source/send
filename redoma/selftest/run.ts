@@ -190,6 +190,8 @@ try {
   rmSync(join(project, "deps/extra.ts"));
   expect(/needs a person at a terminal/.test(command(sync).output), "an update refuses without a terminal");
   expect(/Unknown option "--yes"/.test(command([...sync, "--yes"]).output), "an update refuses options it does not know");
+  expect(/only works inside a GitHub Actions run/.test(command([...sync, "--ci"], { GITHUB_ACTIONS: "" }).output), "an update only runs unattended inside GitHub Actions");
+  expect(/No update script named "nope"/.test(command([join(engine, "sync/action.ts")], { GITHUB_ACTIONS: "true", SYNC_SCRIPT: "nope" }).output), "the GitHub Actions entry point refuses a script that sync/ does not have");
   expect(/now a script in sync/.test(command(cli("update")).output), "the old `update` command points to sync/");
 
   // A source to update from: a copy of the project with one change of every kind.
