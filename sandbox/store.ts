@@ -2,7 +2,7 @@ import type { Database, Databases } from "../deps/databases.ts";
 import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { sha256 } from "./ids.ts";
-import { MASK, type Spec } from "./validate.ts";
+import { MASK, type Condition, type Is, type Spec } from "./validate.ts";
 
 // Where a send lives.
 //
@@ -139,9 +139,46 @@ export async function sendDb(ctx: Ctx, id: string): Promise<Database> {
   return ctx.databases.open(`send-${await sha256(id)}`, SEND_MIGRATIONS);
 }
 
+/** A condition as it was first written: one rule, said by `when` ("change", "status" or "body") and the fields of each. */
+type FirstCondition = Pick<Condition, "url" | "method" | "headers" | "body"> & { when: string; status?: number | null; expect?: string | null; match?: string | null; path?: string | null };
+const FIRST_IS: Record<string, Is> = { equals: "equal", not_equals: "not_equal", contains: "contains", not_contains: "not_contains", greater: "above", less: "below" };
+
+/**
+ * A send whose condition was written in that first shape, with the same condition as the answer it expects.
+ * `{{condition}}` in its delivery was what the rule looked at: it becomes that piece's name. What it had
+ * seen of the answer is dropped: the next one sets what `changed` compares with.
+ */
+export function renewed(state: State): State {
+  const old = state.spec.condition as unknown as FirstCondition | null | undefined;
+  if (!old || typeof old.when !== "string") return state;
+  const field = old.path ?? null;
+  const expect: Condition["expect"] = { status: null, headers: [], body: [] };
+  if (old.when === "status") expect.status = { min: old.status ?? 200, max: old.status ?? 200 };
+  else if (old.when === "change") expect.body = [{ field, is: "changed", value: null }];
+  else {
+    // Only a 2xx answer had its body compared.
+    expect.status = { min: 200, max: 299 };
+    expect.body = [{ field, is: FIRST_IS[old.match ?? "equals"] ?? "equal", value: old.expect ?? "" }];
+  }
+  const piece = `{{condition.${field === null || old.when === "status" ? "body" : `body.${field}`}}}`;
+  const named = (text: string) => text.replaceAll("{{condition}}", piece);
+  const { spec } = state;
+  return {
+    ...state,
+    spec: {
+      ...spec,
+      headers: Object.fromEntries(Object.entries(spec.headers).map(([name, text]) => [name, named(text)])),
+      body: spec.body === null ? null : named(spec.body),
+      condition: { url: old.url, method: old.method, headers: old.headers, body: old.body, on: "match", expect },
+    },
+    seen: null,
+    values: null,
+  };
+}
+
 export async function loadState(db: Database): Promise<State | null> {
   const [row] = await db.query<{ data: string }>("SELECT data FROM send WHERE one = 1");
-  return row ? (JSON.parse(row.data) as State) : null;
+  return row ? renewed(JSON.parse(row.data) as State) : null;
 }
 
 /** The index row of a state, in the order of the columns after `id`. */
@@ -217,7 +254,6 @@ export function view(state: State) {
     retry: state.spec.retry,
     on_failure_url: state.spec.on_failure_url,
     comment: state.spec.comment ?? "",
-    // One written before a condition was the expected answer is not shown: the history says to register it again.
     condition: condition?.expect ? { ...condition, headers: masked(condition.headers) } : null,
     status: state.status,
     next_run: seconds(state.next_run),

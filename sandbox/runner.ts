@@ -279,8 +279,8 @@ function handOff(spec: Spec, answer: Answer | null): Record<string, string> {
 async function check(ctx: Ctx, state: State): Promise<Check> {
   const condition = state.spec.condition!;
   const unmet = (note: string): Check => ({ met: false, status_code: null, note, values: {} });
-  // Written before a condition was the expected answer: it says nothing that can be checked today.
-  if (!condition.expect) return unmet("Esta condição foi cadastrada em um formato que não existe mais: edite o disparo e cadastre a condição de novo.");
+  // In a shape that was never published and is not read: it says nothing that can be checked.
+  if (!condition.expect) return unmet("Esta condição está em um formato que não existe mais: edite o disparo e cadastre a condição de novo.");
   const filled = await fillIn(ctx, condition.headers, condition.body).catch((error: unknown) => ({ failed: error }));
   if ("failed" in filled) return unmet("Não foi possível ler as credenciais da condição.");
   if ("missing" in filled) return unmet(`Credencial não cadastrada: ${filled.missing.join(", ")}. A consulta da condição não foi feita.`);

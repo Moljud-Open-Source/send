@@ -1,5 +1,6 @@
 import type { App, Tests } from "../deps/testing.ts";
 import { canOf, SCHEMA } from "./chancela.ts";
+import { renewed, type State } from "./store.ts";
 import { checkSpec, publicHttps } from "./validate.ts";
 
 // Nothing here reaches the network. Every test answers the app's outbound calls with
@@ -521,6 +522,17 @@ export default function ({ test, assert }: Tests) {
       "condition.expect.headers.0.name", "condition.expect.headers.1.name", "condition.expect.headers.2", "condition.expect.headers.3.value",
     ], "each comparison says where it is wrong");
     assert.equal(wrong({ url: CHECK, on: "mismatch", expect: { status: 200, headers: [{ name: "etag", is: "changed" }] } }), ["condition.expect.headers.0.is"], "an alert does not wait for a change");
+
+    // A send stored when a condition was one rule said by `when` is read as the answer it expects, and passes today's contract.
+    const first = (condition: Json, body: string) => {
+      const state = renewed({ spec: { url: DEST, headers: { "X-V": "v={{condition}}" }, body, condition: { url: CHECK, method: "GET", headers: {}, body: null, status: null, expect: null, match: null, path: null, ...condition } }, seen: "200:abc", value: "x" } as unknown as State);
+      assert.equal(spec(state.spec.condition), state.spec.condition, JSON.stringify(condition));
+      return [state.spec.condition!.expect, state.spec.headers["X-V"], state.spec.body, state.seen];
+    };
+    assert.equal(first({ when: "change", path: "sha" }, "{{condition}}"), [{ status: null, headers: [], body: [{ field: "sha", is: "changed", value: null }] }, "v={{condition.body.sha}}", "{{condition.body.sha}}", null]);
+    assert.equal(first({ when: "status", status: 204 }, "{{TOKEN}}"), [{ status: { min: 204, max: 204 }, headers: [], body: [] }, "v={{condition.body}}", "{{TOKEN}}", null]);
+    assert.equal(first({ when: "body", expect: "10", match: "greater", path: "n" }, "n"), [{ status: { min: 200, max: 299 }, headers: [], body: [{ field: "n", is: "above", value: "10" }] }, "v={{condition.body.n}}", "n", null]);
+    assert.equal(first({ when: "body", expect: "pronto", match: "equals" }, "{{condition}}"), [{ status: { min: 200, max: 299 }, headers: [], body: [{ field: null, is: "equal", value: "pronto" }] }, "v={{condition.body}}", "{{condition.body}}", null]);
   });
 
   scene("the expected answer can look at one field of a JSON body, and the delivery takes pieces of the answer", async (app, world) => {
