@@ -29,17 +29,21 @@ const USERS: Record<string, { email: string; admin: boolean; root: boolean; prop
 const DEST = "https://app-de-envio.com.br/send/";
 const HOOK = "https://app-de-envio.com.br/falhas/";
 const CHECK = "https://repositorio.exemplo.com/versao";
+// The destinations of a send with several requests.
+const BUILD = "https://ci.exemplo.com/build";
+const DEPLOY = "https://ci.exemplo.com/deploy";
+const DOCS = "https://docs.exemplo.com/publicar";
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
 type Json = Record<string, any>;
 type Hit = { url: string; method: string; headers: Record<string, string>; body: string };
-type World = { hits: Hit[]; hooks: Json[]; answers: number[]; checks: Hit[]; checkAnswers: [number, string][]; chancelaCalls: number; chancelaDown: boolean; schemas: Json[]; schemaDown: boolean };
+type World = { hits: Hit[]; hooks: Json[]; answers: number[]; answersOf: Record<string, number[]>; checks: Hit[]; checkAnswers: [number, string][]; chancelaCalls: number; chancelaDown: boolean; schemas: Json[]; schemaDown: boolean };
 
-const newWorld = (): World => ({ hits: [], hooks: [], answers: [], checks: [], checkAnswers: [], chancelaCalls: 0, chancelaDown: false, schemas: [], schemaDown: false });
+const newWorld = (): World => ({ hits: [], hooks: [], answers: [], answersOf: {}, checks: [], checkAnswers: [], chancelaCalls: 0, chancelaDown: false, schemas: [], schemaDown: false });
 
-/** Answers every outbound call of the app. The destination answers 200 unless `answers` says otherwise, one entry per request. */
+/** Answers every outbound call of the app. The destination answers 200 unless `answers` says otherwise, one entry per request, or `answersOf` does for its address. */
 function outside(world: World) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -75,7 +79,7 @@ function outside(world: World) {
       return new Response(text, { status: status || 200 });
     }
     world.hits.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
-    const answer = world.answers.shift() ?? 200;
+    const answer = world.answersOf[request.url]?.shift() ?? world.answers.shift() ?? 200;
     return new Response(`answer ${answer}`, { status: answer });
   };
 }
@@ -119,7 +123,7 @@ export default function ({ test, assert }: Tests) {
     const ok = checkSpec({ url: DEST });
     assert("spec" in ok);
     if ("spec" in ok) {
-      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null, comment: "", condition: null });
+      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, more: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null, comment: "", condition: null });
     }
     for (const url of ["http://exemplo.com/", "https://localhost/", "https://127.0.0.1/", "https://10.0.0.8/x", "https://192.168.1.1/", "https://172.20.0.1/", "https://169.254.169.254/latest", "https://[::1]/", "https://[fd00::1]/", "https://intranet/", "https://api.internal/", "https://user:pass@exemplo.com/", "ftp://exemplo.com", "exemplo.com", "https://0x7f.1/"]) {
       assert.equal(publicHttps(url), null, `refuses ${url}`);
@@ -227,7 +231,8 @@ export default function ({ test, assert }: Tests) {
     assert.equal(world.hits.length, 1);
     const [hit] = world.hits;
     assert.equal([hit!.url, hit!.method, hit!.body, hit!.headers.authorization], [DEST, "POST", send.body, "Bearer segredo-do-destino"]);
-    assert.equal([hit!.headers["x-edge-send-id"], hit!.headers["x-edge-send-run"], hit!.headers["x-edge-send-attempt"]], [send.id, "0", "1"]);
+    assert.equal([hit!.headers["x-edge-send-id"], hit!.headers["x-edge-send-run"], hit!.headers["x-edge-send-request"], hit!.headers["x-edge-send-attempt"]], [send.id, "0", "0", "1"]);
+    assert.equal(made.data.requests, null, "a send with one request has no list");
 
     const after = await get(app, send.id);
     assert.equal([after.status, after.next_run, after.last_status_code, after.finished_at], ["concluido", null, 200, send.time]);
@@ -235,7 +240,7 @@ export default function ({ test, assert }: Tests) {
     const [row] = await executions(app, send.id);
     assert.equal(
       { ...row, duration_ms: 0 },
-      { send_id: send.id, run: 0, attempt: 1, scheduled_at: send.time, started_at: send.time, duration_ms: 0, status_code: 200, error: null, response_body: "answer 200", skipped: false, condition_status_code: null, condition: null },
+      { send_id: send.id, run: 0, request: 0, attempt: 1, scheduled_at: send.time, started_at: send.time, duration_ms: 0, status_code: 200, error: null, response_body: "answer 200", skipped: false, condition_status_code: null, condition: null },
     );
     const [listed] = (await call(app, "GET", "/sends")).data.sends as Json[];
     assert.equal([listed!.id, listed!.status, listed!.last_status_code, listed!.recurrence, "headers" in listed!], [send.id, "concluido", 200, null, false]);
@@ -718,6 +723,124 @@ export default function ({ test, assert }: Tests) {
     await app.runAlarms(single * 1000);
     const went = world.hits.map((hit) => hit.headers["x-edge-send-id"]);
     for (const [id, [, met, note]] of Object.entries(cases)) assert.equal([went.includes(id), await notes(id)], [met, [note]], id);
+  });
+
+  test("the contract of several requests: a list in place of the send's own request", () => {
+    const wrong = (input: Json) => {
+      const checked = checkSpec(input);
+      return "fields" in checked ? Object.keys(checked.fields).sort() : [];
+    };
+    const made = checkSpec({ requests: [{ url: BUILD }, { url: DEPLOY, method: "put", headers: { "X-A": "1" }, body: "b" }, { url: DOCS, method: "GET" }] });
+    assert("spec" in made);
+    if ("spec" in made) {
+      assert.equal([made.spec.url, made.spec.method, made.spec.headers, made.spec.body], [BUILD, "POST", {}, null], "the first is the send's own request");
+      assert.equal(made.spec.more, [{ url: DEPLOY, method: "PUT", headers: { "X-A": "1" }, body: "b" }, { url: DOCS, method: "GET", headers: {}, body: null }]);
+    }
+    const one = checkSpec({ requests: [{ url: BUILD }] });
+    assert.equal("spec" in one ? [one.spec.url, one.spec.more] : [], [BUILD, null], "a list of one is a send with one request");
+
+    assert.equal(wrong({ url: DEST, method: "POST", requests: [{ url: BUILD }, { url: DEPLOY }] }), ["method", "url"], "the list or the send's own request, never both");
+    assert.equal(wrong({ requests: [] }), ["requests"]);
+    assert.equal(wrong({ requests: "x" }), ["requests"]);
+    assert.equal(wrong({ requests: Array.from({ length: 21 }, () => ({ url: BUILD })) }), ["requests"]);
+    assert("spec" in checkSpec({ requests: Array.from({ length: 20 }, () => ({ url: BUILD })) }), "up to 20");
+    assert.equal(
+      wrong({ requests: [{ url: BUILD, time: 1 }, "x", { url: "https://localhost/", method: "TRACE", headers: { "bad name": "y" }, body: 7 }, { url: DOCS, method: "GET", body: "x" }, {}] }),
+      ["requests.0.time", "requests.1", "requests.2.body", "requests.2.headers", "requests.2.method", "requests.2.url", "requests.3.body", "requests.4.url"],
+    );
+    const half = "x".repeat(40 * 1024);
+    assert.equal(wrong({ requests: [{ url: BUILD, body: half }, { url: DEPLOY, body: half }] }), ["requests"], "the bodies together fit where one fits");
+  });
+
+  scene("a send with several requests makes them all at once, and tries again only the ones that failed", async (app, world) => {
+    world.answersOf = { [DEPLOY]: [500, 502, 504], [DOCS]: [503, 200] };
+    const time = soon();
+    const send = {
+      id: "varias", time, retry: { max_trys: 3, delay: 30 }, on_failure_url: HOOK, timeout: 5,
+      requests: [{ url: BUILD, headers: { Authorization: "Bearer segredo-do-build" }, body: "a" }, { url: DEPLOY, method: "PUT", body: "b" }, { url: DOCS, method: "GET" }],
+    };
+    assert.equal(Object.keys((await call(app, "POST", "/sends", { ...send, url: DEST })).data.error.fields), ["url"], "not with the send's own url");
+    const made = await call(app, "POST", "/sends", send);
+    assert.equal(made.status, 201);
+    assert.equal([made.data.url, made.data.method, made.data.headers, made.data.body], [BUILD, "POST", { Authorization: "********" }, "a"], "the first one is also shown as the send's own");
+    assert.equal(made.data.requests, [
+      { url: BUILD, method: "POST", headers: { Authorization: "********" }, body: "a" }, { url: DEPLOY, method: "PUT", headers: {}, body: "b" }, { url: DOCS, method: "GET", headers: {}, body: null },
+    ]);
+    assert(!JSON.stringify(made.data).includes("segredo-do-build"));
+    const [listed] = (await call(app, "GET", "/sends")).data.sends as Json[];
+    assert.equal([listed!.url, listed!.request_count], [BUILD, 3]);
+
+    await app.runAlarms(time * 1000);
+    const by = (hits: Hit[]) => hits.map((hit) => [hit.url, hit.method, hit.body, hit.headers["x-edge-send-request"], hit.headers["x-edge-send-attempt"]]).sort();
+    assert.equal(by(world.hits), [[BUILD, "POST", "a", "0", "1"], [DEPLOY, "PUT", "b", "1", "1"], [DOCS, "GET", "", "2", "1"]]);
+    const sent = (url: string) => world.hits.find((hit) => hit.url === url)!.headers.authorization ?? null;
+    assert.equal([sent(BUILD), sent(DEPLOY)], ["Bearer segredo-do-build", null], "a header is of its own request");
+    let now = await get(app, "varias");
+    assert.equal([now.status, now.attempt, now.last_status_code], ["agendado", 1, 500], "the status of the first that failed");
+
+    world.hits = [];
+    await app.runAlarms(now.next_run * 1000 + 999);
+    assert.equal(by(world.hits), [[DEPLOY, "PUT", "b", "1", "2"], [DOCS, "GET", "", "2", "2"]], "the one that was answered is not made again");
+    world.hits = [];
+    now = await get(app, "varias");
+    await app.runAlarms(now.next_run * 1000 + 999);
+    assert.equal(by(world.hits), [[DEPLOY, "PUT", "b", "1", "3"]]);
+
+    now = await get(app, "varias");
+    assert.equal([now.status, now.last_status_code], ["falho", 504], "one request that never succeeded fails the send");
+    assert.equal(world.hooks.length, 1);
+    assert.equal([world.hooks[0]!.id, world.hooks[0]!.attempts, world.hooks[0]!.failed_requests], ["varias", 3, [1]], "the failure address is told which ones failed");
+    const history = await executions(app, "varias");
+    assert.equal(history.map((row) => [row.attempt, row.request, row.status_code]), [[1, 0, 200], [1, 1, 500], [1, 2, 503], [2, 1, 502], [2, 2, 200], [3, 1, 504]], "one row per request made");
+  });
+
+  scene("the requests of a recurring send go out together at every run, with what the condition answered and their credentials", async (app, world) => {
+    world.checkAnswers = [[200, '{"sha":"abc"}']];
+    const time = soon();
+    const send = {
+      id: "observador", time, recurrence: { every: 1, unit: "minutes" }, condition: { url: CHECK, expect: { status: 200 } },
+      requests: [{ url: BUILD, body: '{"ref":"{{condition.body.sha}}"}' }, { url: DEPLOY, headers: { Authorization: "Bearer {{TOKEN_DO_DEPLOY}}", "X-Sha": "{{condition.body.sha}}" } }],
+    };
+    const refused = await call(app, "POST", "/sends", send);
+    assert.equal([refused.status, Object.keys(refused.data.error.fields)], [400, ["requests.1.headers"]], "a credential nobody registered is named where it is");
+    await call(app, "PUT", "/credentials/TOKEN_DO_DEPLOY", { value: "valor-do-deploy" });
+    assert.equal((await call(app, "POST", "/sends", send)).status, 201);
+
+    await app.runAlarms(time * 1000);
+    await app.runAlarms(time * 1000 + MIN);
+    assert.equal(world.checks.length, 2, "one question per run, whatever the number of requests");
+    assert.equal(world.hits.map((hit) => [hit.url, hit.headers["x-edge-send-run"]]).sort(), [[BUILD, "0"], [BUILD, "1"], [DEPLOY, "0"], [DEPLOY, "1"]]);
+    const deploy = world.hits.find((hit) => hit.url === DEPLOY)!;
+    assert.equal([world.hits.find((hit) => hit.url === BUILD)!.body, deploy.headers.authorization, deploy.headers["x-sha"]], ['{"ref":"abc"}', "Bearer valor-do-deploy", "abc"]);
+    assert.equal((await get(app, "observador")).runs_done, 2);
+  });
+
+  scene("editing the requests: the list is replaced whole, and a mask keeps a value only for the same address", async (app, world) => {
+    const time = soon();
+    const patch = (body: Json) => call(app, "PATCH", "/sends/lista", body);
+    await call(app, "POST", "/sends", { id: "lista", time, requests: [{ url: BUILD, headers: { Authorization: "Bearer do-build" } }, { url: DEPLOY, headers: { Authorization: "Bearer do-deploy" } }] });
+
+    assert.equal(Object.keys((await patch({ url: DOCS, body: "x" })).data.error.fields).sort(), ["body", "url"], "a send with several requests is edited by its list");
+    assert.equal((await patch({ comment: "com comentário" })).data.requests.length, 2, "what is not sent stays");
+
+    // The first one is taken out: the mask of the one left must not get the value of the place it moved to.
+    const moved = await patch({ requests: [{ url: DEPLOY, headers: { Authorization: "********" } }, { url: DOCS, headers: { "X-Novo": "n" } }] });
+    assert.equal([moved.status, moved.data.url, moved.data.requests.map((one: Json) => one.url)], [200, DEPLOY, [DEPLOY, DOCS]]);
+    const stray = await patch({ requests: [{ url: DEPLOY, headers: { Authorization: "********" } }, { url: BUILD, headers: { "X-Novo": "********" } }] });
+    assert.equal([stray.status, Object.keys(stray.data.error.fields)], [400, ["requests.1.headers"]], "a mask needs a value stored for that address");
+
+    await app.runAlarms(time * 1000);
+    assert.equal(world.hits.map((hit) => [hit.url, hit.headers.authorization ?? null, hit.headers["x-novo"] ?? null]).sort(), [[DEPLOY, "Bearer do-deploy", null], [DOCS, null, "n"]]);
+
+    // Back to one request, and from one to several.
+    await call(app, "POST", "/sends", { id: "vai-e-volta", time: soon(2 * HOUR), requests: [{ url: BUILD, headers: { "X-A": "a" }, body: "um" }, { url: DEPLOY }] });
+    const single = await call(app, "PATCH", "/sends/vai-e-volta", { requests: null });
+    assert.equal([single.status, single.data.requests, single.data.url, single.data.body, single.data.headers], [200, null, BUILD, "um", { "X-A": "********" }], "requests null keeps the first");
+    assert.equal((await call(app, "PATCH", "/sends/vai-e-volta", { url: DOCS })).data.url, DOCS, "and it is edited as a send with one request again");
+    const several = await call(app, "PATCH", "/sends/vai-e-volta", { requests: [{ url: DOCS, headers: { "X-A": "********" } }, { url: BUILD }] });
+    assert.equal([several.status, several.data.requests.length], [200, 2]);
+    const [row] = (await call(app, "GET", "/sends?q=vai-e-volta")).data.sends as Json[];
+    assert.equal([row!.url, row!.request_count], [DOCS, 2]);
   });
 
   scene("an id may be 128 characters long, and nothing else is an id", async (app) => {

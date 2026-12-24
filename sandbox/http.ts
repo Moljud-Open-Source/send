@@ -13,8 +13,8 @@ import type { Secrets } from "../deps/secrets.ts";
 export type Ctx = { index: Database; credentials: Database; databases: Databases; secrets: Secrets; http: Http; alarm: Alarm };
 export type Fields = Record<string, string>;
 
-/** The largest request the API reads: a 64 KB body, escaped inside JSON, and room for the rest. */
-const MAX_REQUEST = 400_000;
+/** The largest request the API reads: 64 KB of bodies, escaped inside JSON, the headers of up to 20 requests and room for the rest. */
+const MAX_REQUEST = 1_000_000;
 
 // The brand (sandbox/public/label/) may bring its fonts from /label/ or from Google Fonts.
 // Nothing else comes from another site.

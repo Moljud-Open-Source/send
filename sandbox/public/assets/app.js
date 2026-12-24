@@ -18,6 +18,8 @@ const IS = {
 const ALONE = ["present", "absent", "changed"];
 const ON = { match: "A resposta for a esperada", mismatch: "A resposta não for a esperada, ou não vier (alerta)" };
 const MAX_COMPARES = 10;
+const MAX_REQUESTS = 20; // how many requests one send may make
+const METHODS = ["POST", "GET", "PUT", "PATCH", "DELETE"];
 const PAGE = 50;
 
 let me = null;
@@ -145,7 +147,7 @@ const blank = (title, text, ...more) => h("div", { class: "blank" }, h("b", null
 // ---- Export and import ----
 
 /** What defines a send: what POST /sends takes. The rest of what the API shows is its state. */
-const SCHEMA = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
+const SCHEMA = ["id", "url", "method", "headers", "body", "requests", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
 const MAX_IMPORT = 1024 * 1024;
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -153,7 +155,9 @@ const isObject = (value) => typeof value === "object" && value !== null && !Arra
 async function exportSchema(id) {
   const result = await call("GET", path(id));
   if (!result.ok) return toast(problem(result));
-  const schema = Object.fromEntries(SCHEMA.filter((key) => key in result.data).map((key) => [key, result.data[key]]));
+  // A send with several requests is defined by its list: the first one, shown also as the send's own, is not said twice.
+  const own = result.data.requests ? ["url", "method", "headers", "body"] : ["requests"];
+  const schema = Object.fromEntries(SCHEMA.filter((key) => key in result.data && !own.includes(key)).map((key) => [key, result.data[key]]));
   const link = h("a", { href: URL.createObjectURL(new Blob([`${JSON.stringify(schema, null, 2)}\n`], { type: "application/json" })), download: `${id}.json` });
   document.body.append(link);
   link.click();
@@ -175,8 +179,10 @@ function draftOf(data) {
   const condition = isObject(data.condition) ? data.condition : null;
   const expect = isObject(condition?.expect) ? condition.expect : {};
   const status = isObject(expect.status) ? { min: number(expect.status.min), max: number(expect.status.max) } : null;
+  const request = (one) => ({ url: text(one.url) ?? "", method: text(one.method), headers: headers(one.headers), body: text(one.body) });
+  const requests = Array.isArray(data.requests) ? data.requests.filter(isObject).slice(0, MAX_REQUESTS).map(request) : [];
   return {
-    id: text(data.id) ?? "", url: text(data.url) ?? "", method: text(data.method), headers: headers(data.headers), body: text(data.body),
+    id: text(data.id) ?? "", ...request(data), requests: requests.length > 0 ? requests : null,
     time: number(data.time),
     recurrence: recurrence && { every: number(recurrence.every), unit: text(recurrence.unit), end_time: number(recurrence.end_time), max_runs: number(recurrence.max_runs) },
     timeout: number(data.timeout),
@@ -201,7 +207,7 @@ async function importFile(file) {
   }
   if (!draft) return toast("O JSON deve ser um objeto com os campos de um disparo.");
   drawForm(null, draft);
-  const blanks = [draft.headers, draft.condition?.headers ?? {}].some((headers) => Object.values(headers).includes(""));
+  const blanks = [...(draft.requests ?? [draft]), draft.condition ?? {}].some((one) => Object.values(one.headers ?? {}).includes(""));
   toast(blanks ? "JSON importado. Preencha os valores dos headers: eles não vão no arquivo." : "JSON importado. Confira os campos e cadastre.");
 }
 
@@ -248,7 +254,7 @@ async function drawList() {
   const { sends, next_cursor: next } = result.data;
   const rows = sends.map((send) => h("tr", null,
     h("td", null, h("a", { class: "id", href: `#/s/${encodeURIComponent(send.id)}` }, send.id), send.comment && h("span", { class: "sub2" }, send.comment), h("span", { class: "sub2" }, `por ${send.created_by}`)),
-    h("td", { class: "url" }, pill(send.method, "code"), " ", send.url),
+    h("td", { class: "url" }, pill(send.method, "code"), " ", send.url, send.request_count > 1 && h("span", { class: "sub2" }, `e mais ${send.request_count - 1} ${send.request_count === 2 ? "requisição" : "requisições"}`)),
     h("td", null, statePill(send.status)),
     h("td", null, when(send.next_run)),
     h("td", null, every(send.recurrence)),
@@ -284,9 +290,6 @@ function drawForm(send, draft = null) {
   const whole = (control) => (control.value.trim() === "" ? null : Number(control.value));
 
   const id = input({ type: "text", value: from?.id ?? "", disabled: editing, placeholder: "mensagem-caso-3", maxLength: 128, autocomplete: "off", spellcheck: false });
-  const url = input({ type: "url", value: from?.url ?? "", placeholder: "https://app-de-envio.com.br/send/", spellcheck: false });
-  const method = h("select", null, ["POST", "GET", "PUT", "PATCH", "DELETE"].map((name) => opt(name, name, from?.method ?? "POST")));
-  const body = h("textarea", { class: "codearea", rows: 6, spellcheck: false, placeholder: '{"mensagem":"o seu processo teve um novo andamento"}' }, from?.body ?? "");
   // A send being edited keeps its time unless the person changes it: only then is the schedule started over.
   const startedAt = from ? toLocalInput(from.time) : "";
   const time = input({ type: "datetime-local", step: 1, value: startedAt });
@@ -324,7 +327,70 @@ function drawForm(send, draft = null) {
     };
     return { rows, read, button: h("button", { class: "btn sm", type: "button", onclick: () => add() }, icon("plus"), "Adicionar header") };
   };
-  const mainHeaders = headerList(from?.headers);
+
+  /**
+   * The requests of the send, one card each: where it goes and what it carries. A send has at least one;
+   * with several, every run makes them all at the same time.
+   */
+  const requestList = (stored) => {
+    const cards = h("div", { class: "stack" });
+    const button = h("button", { class: "btn sm", type: "button", onclick: () => add().url.focus() }, icon("plus"), "Adicionar requisição");
+    let list = [];
+    const sync = () => {
+      button.hidden = list.length >= MAX_REQUESTS;
+      list.forEach((card, index) => {
+        card.title.textContent = `Requisição ${index + 1}`;
+        card.remove.hidden = list.length < 2;
+      });
+    };
+    function add(one = null) {
+      const url = input({ type: "url", value: one?.url ?? "", placeholder: "https://app-de-envio.com.br/send/", spellcheck: false });
+      const method = h("select", null, METHODS.map((name) => opt(name, name, one?.method ?? "POST")));
+      const headers = headerList(one?.headers);
+      const body = h("textarea", { class: "codearea", rows: 5, spellcheck: false, placeholder: '{"mensagem":"o seu processo teve um novo andamento"}' }, one?.body ?? "");
+      const title = h("p", { class: "sub" });
+      const remove = h("button", { class: "btn sm", type: "button" }, "Remover");
+      const errors = { url: h("p", { class: "err" }), method: h("p", { class: "err" }), headers: h("p", { class: "err" }), body: h("p", { class: "err" }), whole: h("p", { class: "err" }) };
+      const field = (label, control, key) => {
+        const made = fld(label, control);
+        made.append(errors[key]);
+        return made;
+      };
+      const box = h("div", { class: "request" },
+        h("div", { class: "panel-head" }, title, h("span", { class: "grow" }), remove),
+        errors.whole,
+        h("div", { class: "row2 request-to" }, field("Método", method, "method"), field("Endereço de destino", url, "url")),
+        h("div", { class: "fld" }, h("span", { class: "lbl" }, "Headers"), headers.rows, headers.button, errors.headers),
+        field("Corpo", body, "body"));
+      const card = {
+        box, title, remove, url,
+        read: () => ({ url: url.value.trim(), method: method.value, headers: headers.read(), body: body.value === "" ? null : body.value }),
+        // The server names a wrong field of a list by the place of its request ("requests.1.url"); of a send with one request, by the field alone.
+        place: (at) => {
+          for (const [key, slot] of Object.entries(errors)) slot.dataset.err = key === "whole" ? (at === "" ? "" : at.slice(0, -1)) : `${at}${key}`;
+        },
+      };
+      remove.addEventListener("click", () => {
+        list = list.filter((other) => other !== card);
+        box.remove();
+        sync();
+      });
+      list.push(card);
+      cards.append(box);
+      sync();
+      return card;
+    }
+    for (const one of stored) add(one);
+    /** The requests as the API takes them: the send's own fields when it is one, `requests` when they are several. */
+    const read = () => {
+      // A send that had several keeps being edited by its list, also down to one: the mask of a header is then looked up by its address.
+      const several = list.length > 1 || Boolean(send?.requests);
+      list.forEach((card, index) => card.place(several ? `requests.${index}.` : ""));
+      return several ? { requests: list.map((card) => card.read()) } : list[0].read();
+    };
+    return { cards, button, read, first: () => list[0] };
+  };
+  const requests = requestList(from?.requests ?? [from ?? null]);
 
   // The condition: another request, asked before each run, whose answer says whether the send goes out.
   const before = from?.condition ?? null;
@@ -445,10 +511,7 @@ function drawForm(send, draft = null) {
 
   const collect = () => {
     const data = {
-      url: url.value.trim(),
-      method: method.value,
-      headers: mainHeaders.read(),
-      body: body.value === "" ? null : body.value,
+      ...requests.read(),
       recurrence: repeat.checked ? { every: whole(everyN), unit: unit.value, end_time: fromLocalInput(endTime.value), max_runs: whole(maxRuns) } : null,
       timeout: whole(timeout) ?? 30,
       retry: { max_trys: whole(trys) ?? 1, delay: whole(delay) ?? 30, backoff: backoff.value },
@@ -477,21 +540,19 @@ function drawForm(send, draft = null) {
     location.hash = `#/s/${encodeURIComponent(result.data.id)}`;
   } },
     h("section", { class: "panel" },
-      h("h3", null, "Requisição"),
+      h("h3", null, "Disparo"),
       fld("Id", id, { key: "id", help: editing ? "O id não muda." : "Único. Letras minúsculas, números, - e _, até 128 caracteres." }),
-      fld("Comentário (opcional)", comment, { key: "comment", help: "Diz o que é este id. Aparece na lista e é encontrado pela busca. Até 500 caracteres." }),
-      h("div", { class: "row2" },
-        fld("Método", method, { key: "method" }),
-        fld("Tempo limite (segundos)", timeout, { key: "timeout", help: "Sem resposta nesse tempo, a tentativa conta como falha." })),
-      fld("Endereço de destino", url, { key: "url", help: "Apenas https:// em endereço público." }),
-      h("div", { class: "fld" },
-        h("span", { class: "lbl" }, "Headers"),
-        mainHeaders.rows,
-        mainHeaders.button,
-        h("p", { class: "help" }, editing ? `Os valores guardados não são mostrados. Deixe ${MASK} para manter o valor, ou digite um novo.` : "Os valores ficam guardados e nunca mais são mostrados."),
-        h("p", { class: "help" }, "Para um token, prefira uma credencial: escreva ", code("Bearer {{NOME}}"), " e cadastre o valor em ", h("a", { href: "#/credenciais" }, "Credenciais"), ". Trocar o token lá vale para todos os disparos que o usam."),
-        h("p", { class: "err", data: { err: "headers" } })),
-      fld("Corpo", body, { key: "body", help: "Enviado como está, até 64 KB. {{NOME}} é trocado pelo valor da credencial com esse nome na hora do envio." })),
+      fld("Comentário (opcional)", comment, { key: "comment", help: "Diz o que é este id. Aparece na lista e é encontrado pela busca. Até 500 caracteres." })),
+    h("section", { class: "panel" },
+      h("h3", null, "Requisições"),
+      h("p", { class: "help" }, `Um disparo faz uma requisição ou várias, até ${MAX_REQUESTS}, cada uma para o seu endereço. Com várias, todas saem ao mesmo tempo em cada execução, e a execução só é um sucesso quando todas têm sucesso: uma nova tentativa refaz apenas as que falharam.`),
+      requests.cards,
+      h("div", null, requests.button),
+      h("p", { class: "err", data: { err: "requests" } }),
+      h("p", { class: "help" }, "Endereços: apenas https:// em endereço público. Corpo: enviado como está; os corpos de todas as requisições somam até 64 KB."),
+      h("p", { class: "help" }, editing ? `Os valores guardados dos headers não são mostrados. Deixe ${MASK} para manter o valor, ou digite um novo. Em um disparo com várias requisições, trocar o endereço de uma pede os valores dos headers dela de novo.` : "Os valores dos headers ficam guardados e nunca mais são mostrados."),
+      h("p", { class: "help" }, "Para um token, prefira uma credencial: escreva ", code("Bearer {{NOME}}"), " em um header ou ", code("{{NOME}}"), " no corpo, e cadastre o valor em ", h("a", { href: "#/credenciais" }, "Credenciais"), ". O nome é trocado pelo valor na hora do envio, e trocar o token lá vale para todos os disparos que o usam."),
+      fld("Tempo limite (segundos)", timeout, { key: "timeout", help: "De cada requisição. Sem resposta nesse tempo, a tentativa conta como falha." })),
     h("section", { class: "panel" },
       h("h3", null, "Quando"),
       fld("Primeiro disparo", time, { key: "time", help: "No horário deste navegador. Em branco, dispara assim que for cadastrado." }),
@@ -504,7 +565,7 @@ function drawForm(send, draft = null) {
       h("label", { class: "check" }, conditional, "Só disparar se uma condição for atendida"),
       conditionBox,
       h("p", { class: "help" }, "Uma execução em que a condição não é atendida não faz a requisição, aparece no histórico como “Não disparou” e não conta no máximo de execuções. Um disparo único consulta uma vez só."),
-      h("p", { class: "help" }, "Para repassar ao destino o que a consulta respondeu, escreva no corpo ou em um header do disparo: ", code("{{condition.status}}"), ", ", code("{{condition.body}}"), " (o corpo inteiro), ", code("{{condition.body.data.id}}"), " (um campo do JSON) ou ", code("{{condition.header.etag}}"), "."),
+      h("p", { class: "help" }, "Para repassar ao destino o que a consulta respondeu, escreva no corpo ou em um header de qualquer requisição do disparo: ", code("{{condition.status}}"), ", ", code("{{condition.body}}"), " (o corpo inteiro), ", code("{{condition.body.data.id}}"), " (um campo do JSON) ou ", code("{{condition.header.etag}}"), "."),
       h("p", { class: "err", data: { err: "condition" } })),
     h("section", { class: "panel" },
       h("h3", null, "Se falhar"),
@@ -513,7 +574,7 @@ function drawForm(send, draft = null) {
         fld("Tentativas por execução", trys, { key: "retry.max_trys", help: "1 = sem nova tentativa." }),
         fld("Espera entre tentativas (segundos)", delay, { key: "retry.delay" })),
       fld("Espera", backoff, { key: "retry.backoff" }),
-      fld("Avisar neste endereço quando esgotar as tentativas (opcional)", failure, { key: "on_failure_url", help: "Recebe um POST com id, attempts, last_status_code e failed_at." })),
+      fld("Avisar neste endereço quando esgotar as tentativas (opcional)", failure, { key: "on_failure_url", help: "Recebe um POST com id, attempts, last_status_code e failed_at; de um disparo com várias requisições, também failed_requests: quais falharam." })),
     h("div", { class: "actions" }, submit, h("a", { class: "btn", href: back }, "Cancelar")));
 
   fill($("view"),
@@ -522,7 +583,7 @@ function drawForm(send, draft = null) {
       h("div", null, h("h2", null, editing ? "Editar disparo" : "Novo disparo"), !editing && h("p", { class: "lead" }, "Preencha os campos, ou importe o JSON de um disparo: o arquivo de “Exportar schema” ou o corpo de um POST /sends.")),
       !editing && h("div", { class: "actions" }, picker, h("button", { class: "btn", type: "button", onclick: () => picker.click() }, "Importar JSON"))),
     form);
-  (editing ? url : id).focus();
+  (editing ? requests.first().url : id).focus();
 }
 
 // ---- One send ----
@@ -570,27 +631,31 @@ async function drawSend(id, editing) {
     ? [every(send.recurrence), send.recurrence.max_runs && `, no máximo ${send.recurrence.max_runs} execuções`, send.recurrence.end_time && `, até ${when(send.recurrence.end_time)}`]
     : "Disparo único";
   const item = (name, ...value) => [h("dt", null, name), h("dd", null, value)];
-  const headers = Object.keys(send.headers);
   const condition = send.condition;
+  const masks = (headers) => (Object.keys(headers).length === 0 ? "Nenhum" : Object.keys(headers).map((name) => h("div", { class: "mono" }, `${name}: ${MASK}`)));
+  /** One request of the send: where it goes and what it carries. */
+  const request = (one, title = null) => [
+    title && h("p", { class: "sub" }, title),
+    h("dl", { class: "kv" }, item("Destino", pill(one.method, "code"), " ", one.url), item("Headers", masks(one.headers))),
+    one.body !== null && [h("p", { class: "sub" }, title ? `Corpo da ${title.toLowerCase()}` : "Corpo"), h("pre", { class: "code" }, one.body)]];
 
   fill(root, back,
     h("div", { class: "head" }, h("div", null, h("h2", { class: "mono" }, send.id), h("p", { class: "lead" }, statePill(send.status), ` Cadastrado por ${send.created_by} em ${when(send.created_at)}.`), send.comment && h("p", { class: "lead" }, send.comment)), actions),
     h("div", { class: "split" },
       h("section", { class: "panel" },
-        h("h3", null, "Requisição"),
+        h("h3", null, send.requests ? `${send.requests.length} requisições, feitas ao mesmo tempo` : "Requisição"),
+        send.requests ? send.requests.map((one, index) => request(one, `Requisição ${index + 1}`)) : request(send),
+        send.requests && h("p", { class: "sub" }, "De todas"),
         h("dl", { class: "kv" },
-          item("Destino", pill(send.method, "code"), " ", send.url),
-          item("Headers", headers.length === 0 ? "Nenhum" : headers.map((name) => h("div", { class: "mono" }, `${name}: ${MASK}`))),
           item("Tempo limite", `${send.timeout} s`),
-          item("Se falhar", retry),
+          item("Se falhar", send.requests && send.retry.max_trys > 1 ? `${retry}; só as requisições que falharam são refeitas` : retry),
           item("Aviso de falha", send.on_failure_url ?? "Nenhum")),
-        send.body !== null && [h("p", { class: "sub" }, "Corpo"), h("pre", { class: "code" }, send.body)],
         condition && [
           h("h3", null, "Condição"),
           h("dl", { class: "kv" },
             item("Consulta", pill(condition.method, "code"), " ", condition.url),
             item("Resposta", expected(condition)),
-            Object.keys(condition.headers).length > 0 && item("Headers", Object.keys(condition.headers).map((name) => h("div", { class: "mono" }, `${name}: ${MASK}`)))),
+            Object.keys(condition.headers).length > 0 && item("Headers", masks(condition.headers))),
           condition.body !== null && [h("p", { class: "sub" }, "Corpo da consulta"), h("pre", { class: "code" }, condition.body)]]),
       h("section", { class: "panel" },
         h("h3", null, "Agenda"),
@@ -605,10 +670,11 @@ async function drawSend(id, editing) {
     h("div", { class: "group-title" }, h("h3", null, "Histórico de execuções"), h("span", { class: "grow" }), h("button", { class: "btn sm", type: "button", onclick: () => drawSend(id, false) }, "Atualizar")),
     h("p", { class: "lead" }, "Cada tentativa dos últimos 30 dias, e cada execução que a condição segurou. Clique em uma linha para ver a resposta do destino."),
     h("div", { id: "history" }));
-  drawHistory(id, [null]);
+  drawHistory(id, [null], send.requests);
 }
 
-async function drawHistory(id, trail) {
+/** `requests` is the list of a send with several requests, to say which one each attempt was of; null when it has one. */
+async function drawHistory(id, trail, requests) {
   const params = new URLSearchParams({ limit: String(PAGE) });
   if (trail.at(-1)) params.set("cursor", trail.at(-1));
   const result = await call("GET", path(id, `/executions?${params}`));
@@ -618,9 +684,12 @@ async function drawHistory(id, trail) {
   const { executions, next_cursor: next } = result.data;
   if (executions.length === 0 && trail.length === 1) return fill(root, blank("Nenhuma execução ainda.", "As tentativas aparecem aqui assim que o disparo for feito."));
 
+  // The history may be of when the send had several requests, or others: an attempt names its request by its place.
+  const several = Boolean(requests) || executions.some((row) => row.request > 0);
+  const which = (row) => (row.skipped ? "–" : [`Requisição ${row.request + 1}`, requests?.[row.request] && h("span", { class: "sub2" }, requests[row.request].url)]);
   const rows = executions.flatMap((row) => {
     const ok = row.status_code !== null && row.status_code >= 200 && row.status_code <= 299;
-    const detail = h("tr", { class: "more", hidden: true }, h("td", { colSpan: 6 },
+    const detail = h("tr", { class: "more", hidden: true }, h("td", { colSpan: several ? 7 : 6 },
       row.condition && h("p", { class: "note" }, h("b", null, "Condição: "), row.condition, row.condition_status_code !== null && ` (status ${row.condition_status_code})`),
       row.skipped && h("p", { class: "note" }, "A requisição ao destino não foi feita."),
       row.error && h("p", { class: "note" }, h("b", null, "Erro: "), row.error),
@@ -630,16 +699,17 @@ async function drawHistory(id, trail) {
       h("td", null, when(row.started_at)),
       h("td", { class: "mono" }, String(row.run)),
       h("td", { class: "mono" }, row.skipped ? "–" : String(row.attempt)),
+      several && h("td", null, which(row)),
       h("td", null, row.skipped ? pill("Não disparou", "warn") : ok ? pill("Sucesso", "ok") : pill("Falha", "bad")),
       h("td", null, row.skipped ? (row.condition ?? "–") : row.status_code === null ? (row.error ?? "–") : statusCode(row.status_code)),
       h("td", { class: "mono" }, `${row.duration_ms} ms`));
     return [line, detail];
   });
   fill(root,
-    table(["Início", "Execução", "Tentativa", "Resultado", "Status", "Duração"], rows),
+    table(["Início", "Execução", "Tentativa", several && "Requisição", "Resultado", "Status", "Duração"].filter(Boolean), rows),
     (trail.length > 1 || next) && h("div", { class: "pager" },
-      h("button", { class: "btn", type: "button", disabled: trail.length < 2, onclick: () => drawHistory(id, trail.slice(0, -1)) }, icon("left"), "Mais recentes"),
-      h("button", { class: "btn", type: "button", disabled: !next, onclick: () => drawHistory(id, [...trail, next]) }, "Mais antigas", icon("right"))));
+      h("button", { class: "btn", type: "button", disabled: trail.length < 2, onclick: () => drawHistory(id, trail.slice(0, -1), requests) }, icon("left"), "Mais recentes"),
+      h("button", { class: "btn", type: "button", disabled: !next, onclick: () => drawHistory(id, [...trail, next], requests) }, "Mais antigas", icon("right"))));
 }
 
 // ---- Credentials ----

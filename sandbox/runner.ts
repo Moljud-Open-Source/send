@@ -3,7 +3,7 @@ import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { sha256 } from "./ids.ts";
 import { erase, FINAL, loadState, record, RETENTION_MS, save, sendDb, type State } from "./store.ts";
-import { NUMERIC, pieceOf, type Compare, type Is, type Piece, type Spec, type Unit } from "./validate.ts";
+import { NUMERIC, pieceOf, targets, type Compare, type Is, type Piece, type Spec, type Target, type Unit } from "./validate.ts";
 
 // What happens when a send wakes: deliver, and decide when it wakes next.
 //
@@ -14,6 +14,11 @@ import { NUMERIC, pieceOf, type Compare, type Is, type Piece, type Spec, type Un
 // A run is one scheduled delivery; an attempt is one request of it. Run N of
 // a recurring send happens at `anchor + N × interval`, whatever happened
 // before: a slow or retried run never moves the ones after it.
+//
+// A send may have several requests: a run makes them all at the same time,
+// each to its own address, and is a success when every one was answered with
+// success. An attempt after a failure is only of the requests that failed:
+// the ones already answered are not made again in that run.
 //
 // A send with a condition asks it first, once per run: another request, whose
 // answer says whether this run goes out. A run held back makes no request to
@@ -29,8 +34,8 @@ import { NUMERIC, pieceOf, type Compare, type Is, type Piece, type Spec, type Un
 //
 // The handler can run more than once for the same ring (see deps/alarms.ts),
 // so a delivery may be repeated: every request carries the headers
-// X-Edge-Send-Id, X-Edge-Send-Run and X-Edge-Send-Attempt for the destination
-// to tell a repeat from a new one.
+// X-Edge-Send-Id, X-Edge-Send-Run, X-Edge-Send-Request and X-Edge-Send-Attempt
+// for the destination to tell a repeat from a new one.
 
 const UNIT_MS: Record<Unit, number> = { minutes: 60_000, hours: 3_600_000, days: 86_400_000, weeks: 604_800_000 };
 const RESPONSE_LIMIT = 4096;
@@ -55,6 +60,7 @@ function finish(state: State, status: "concluido" | "falho", now: number): void 
   state.finished_at = now;
   state.next_run = null;
   state.attempt = 0;
+  state.done = null;
 }
 
 /**
@@ -67,6 +73,7 @@ function finish(state: State, status: "concluido" | "falho", now: number): void 
 export function schedule(state: State, now: number, from = 0, late = 0): void {
   const recurrence = state.spec.recurrence;
   state.attempt = 0;
+  state.done = null;
   state.finished_at = null;
   if (!recurrence) {
     state.run = 0;
@@ -90,7 +97,7 @@ export async function arm(ctx: Ctx, state: State): Promise<void> {
   else await ctx.alarm.cancel(state.id);
 }
 
-type Outcome = { status_code: number | null; error: string | null; response_body: string | null };
+type Outcome = { status_code: number | null; error: string | null; response_body: string | null; duration_ms: number };
 
 /** The first `limit` bytes of the answer. */
 async function firstBytes(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
@@ -134,11 +141,17 @@ async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>):
   }
 }
 
-/** One request to the destination. Never throws: a failure is an outcome. */
-async function deliver(ctx: Ctx, state: State, attempt: number, values: Record<string, string> | null): Promise<Outcome> {
+/** One request of the send, the one at `place`, to its destination. Never throws: a failure is an outcome. */
+async function deliver(ctx: Ctx, state: State, place: number, attempt: number, values: Record<string, string> | null): Promise<Outcome> {
+  const started = Date.now();
+  const outcome = await request(ctx, state, targets(state.spec)[place]!, place, attempt, values);
+  return { ...outcome, duration_ms: Date.now() - started };
+}
+
+async function request(ctx: Ctx, state: State, target: Target, place: number, attempt: number, values: Record<string, string> | null): Promise<Omit<Outcome, "duration_ms">> {
   const { spec } = state;
   // Credentials are read now, not when the send was registered: a token replaced since then is the one that goes.
-  const filled = await fillIn(ctx, spec.headers, spec.body).catch((error: unknown) => ({ failed: error }));
+  const filled = await fillIn(ctx, target.headers, target.body).catch((error: unknown) => ({ failed: error }));
   if ("failed" in filled) return { status_code: null, error: "Não foi possível ler as credenciais.", response_body: null };
   if ("missing" in filled) {
     return { status_code: null, error: `Credencial não cadastrada: ${filled.missing.join(", ")}. A requisição não foi feita.`, response_body: null };
@@ -151,11 +164,12 @@ async function deliver(ctx: Ctx, state: State, attempt: number, values: Record<s
   for (const [name, text] of Object.entries(filled.headers)) headers.set(name, hand(text, true)); // a header is one line
   headers.set("X-Edge-Send-Id", state.id);
   headers.set("X-Edge-Send-Run", String(state.run));
+  headers.set("X-Edge-Send-Request", String(place));
   headers.set("X-Edge-Send-Attempt", String(attempt));
   try {
     return await within(spec.timeout * 1000, async (signal) => {
       // A redirect is not followed: it could lead where a send is not allowed to go. It counts as a failure.
-      const response = await ctx.http.fetch(spec.url, { method: spec.method, headers, body: body ?? undefined, redirect: "manual", signal });
+      const response = await ctx.http.fetch(target.url, { method: target.method, headers, body: body ?? undefined, redirect: "manual", signal });
       return { status_code: response.status, error: null, response_body: await head(response) };
     });
   } catch (error) {
@@ -262,7 +276,7 @@ async function compare(what: string, { is, value }: Compare, answer: Answer, see
 function handOff(spec: Spec, answer: Answer | null): Record<string, string> {
   const values: Record<string, string> = {};
   let room = VALUES_LIMIT;
-  for (const text of [...Object.values(spec.headers), spec.body ?? ""]) {
+  for (const text of targets(spec).flatMap((one) => [...Object.values(one.headers), one.body ?? ""])) {
     for (const [, name] of text.matchAll(VALUE)) {
       const piece = pieceOf(name);
       // What names no piece, such as `{{condition.x}}`, is text like any other: it goes as written.
@@ -326,8 +340,11 @@ async function check(ctx: Ctx, state: State): Promise<Check> {
   return { met, status_code: answer?.status ?? null, note, values: met ? handOff(state.spec, answer) : {}, ...(seen ? { seen } : {}) };
 }
 
-/** Tells `on_failure_url` that a run used up its attempts. Best effort: its own failure is only logged. */
-async function reportFailure(ctx: Ctx, state: State, attempts: number, lastStatus: number | null, failedAt: number): Promise<void> {
+/**
+ * Tells `on_failure_url` that a run used up its attempts. Best effort: its own failure is only logged.
+ * Of a send with several requests it also says which ones failed (`failed`, their places).
+ */
+async function reportFailure(ctx: Ctx, state: State, attempts: number, lastStatus: number | null, failedAt: number, failed: number[]): Promise<void> {
   const url = state.spec.on_failure_url;
   if (!url) return;
   try {
@@ -335,7 +352,7 @@ async function reportFailure(ctx: Ctx, state: State, attempts: number, lastStatu
       const response = await ctx.http.fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Edge-Send-Id": state.id, "X-Edge-Send-Run": String(state.run) },
-        body: JSON.stringify({ id: state.id, attempts, last_status_code: lastStatus, failed_at: seconds(failedAt) }),
+        body: JSON.stringify({ id: state.id, attempts, last_status_code: lastStatus, failed_at: seconds(failedAt), ...(state.spec.more?.length ? { failed_requests: failed } : {}) }),
         redirect: "manual",
         signal,
       });
@@ -387,7 +404,7 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
     if (!checked.met) {
       const duration = Date.now() - began;
       await record(db, {
-        run: state.run, attempt: 0, scheduled_at: slot(state, state.run), started_at: now, duration_ms: duration, status_code: null, error: null, response_body: null,
+        run: state.run, request: 0, attempt: 0, scheduled_at: slot(state, state.run), started_at: now, duration_ms: duration, status_code: null, error: null, response_body: null,
         skipped: true, condition_status_code: checked.status_code, condition: checked.note,
       });
       // Not a run made: it does not count for `max_runs`. A send that does not repeat had its one chance.
@@ -403,38 +420,46 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
     await save(ctx, db, current);
   }
 
-  const started = Date.now();
   // In a send without a condition `{{condition.…}}` is text like any other.
-  const outcome = await deliver(ctx, state, attempt, state.spec.condition ? (state.values ?? {}) : null);
-  const duration = Date.now() - started;
+  const values = state.spec.condition ? (state.values ?? {}) : null;
+  // Every request not yet answered with success in this run, all at the same time.
+  const answered = state.done ?? [];
+  const places = targets(state.spec).map((_, place) => place).filter((place) => !answered.includes(place));
+  const outcomes = await Promise.all(places.map((place) => deliver(ctx, state, place, attempt, values)));
   const end = now + (Date.now() - began);
 
   const current = await loadState(db);
-  if (!current) return; // deleted while the request was out
-  await record(db, { run: state.run, attempt, scheduled_at: slot(state, state.run), started_at: now, duration_ms: duration, ...outcome,
+  if (!current) return; // deleted while the requests were out
+  await record(db, ...outcomes.map((outcome, at) => ({
+    run: state.run, request: places[at]!, attempt, scheduled_at: slot(state, state.run), started_at: now, ...outcome,
     skipped: false, condition_status_code: checked?.status_code ?? null, condition: checked?.note ?? null,
-  });
-  current.last_status_code = outcome.status_code;
+  })));
+  const succeeded = (outcome: Outcome) => outcome.status_code !== null && outcome.status_code >= 200 && outcome.status_code <= 299;
+  const failed = places.filter((_, at) => !succeeded(outcomes[at]!));
+  // What the list shows: the status of the first request that failed, or of the first one when none did.
+  const shown = (outcomes.find((outcome) => !succeeded(outcome)) ?? outcomes[0])?.status_code ?? null;
+  current.last_status_code = shown;
   if (current.rev !== rev) {
-    // Paused through the API while the request was out: the result is kept, the schedule is theirs.
+    // Paused through the API while the requests were out: the result is kept, the schedule is theirs.
     await save(ctx, db, current);
     return;
   }
 
-  const ok = outcome.status_code !== null && outcome.status_code >= 200 && outcome.status_code <= 299;
+  const ok = failed.length === 0;
   const { retry, recurrence } = current.spec;
   if (!ok && attempt < retry.max_trys) {
     const retryAt = end + retry.delay * 1000 * (retry.backoff === "exponential" ? 2 ** (attempt - 1) : 1);
     // A retry that would land on the next run's time is not made: this run ends as failed and the next one is on time.
     if (!recurrence || retryAt < slot(current, current.run + 1)) {
       current.attempt = attempt;
+      current.done = places.length === failed.length ? answered : [...answered, ...places.filter((place) => !failed.includes(place))];
       current.status = "agendado";
       current.next_run = retryAt;
       await save(ctx, db, current);
       return arm(ctx, current);
     }
   }
-  if (!ok) await reportFailure(ctx, current, attempt, outcome.status_code, end);
+  if (!ok) await reportFailure(ctx, current, attempt, shown, end, failed);
 
   current.runs_done++;
   current.passed = null;

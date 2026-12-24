@@ -32,10 +32,11 @@ curl -X POST https://YOUR-EDGE-SEND/sends \
 | Field | Required | Rule |
 |---|---|---|
 | `id` | yes | Unique; a repeated one answers **409**. Characters `a-z 0-9 - _`, up to 128 |
-| `url` | yes | Only `https://` on a public address. `localhost`, IPs of internal networks and addresses with a user and password are refused |
+| `url` | yes, or `requests` | Only `https://` on a public address. `localhost`, IPs of internal networks and addresses with a user and password are refused |
 | `method` | no | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Default `POST` |
 | `headers` | no | Object, text → text. Up to 50 headers and 16 KB |
 | `body` | no | Text, sent as it is. Up to 64 KB. Not with `GET` |
+| `requests` | no | A list of requests, in place of `url`, `method`, `headers` and `body`: every run makes them all at the same time. See [Several requests](#several-requests) |
 | `time` | no | Unix seconds (UTC): when the first run happens. Absent = at once |
 | `recurrence` | no | Absent = a single run. See below |
 | `timeout` | no | Seconds, from 1 to 300. Default 30 |
@@ -47,6 +48,54 @@ curl -X POST https://YOUR-EDGE-SEND/sends \
 | `condition` | no | Another request, asked before each run: the send only goes out when its answer meets a rule. See [Condition](#condition) |
 
 Unknown fields are refused, so a typo does not go by in silence.
+
+### Several requests
+
+One id may hold several requests, each to its own address. Every run makes them all **at the same time**. Write them in `requests`, in place of the send's own `url`, `method`, `headers` and `body`:
+
+```json
+{
+  "id": "dependency-watcher",
+  "comment": "When the library has a new commit, runs the workflows of everything that depends on it",
+  "recurrence": { "every": 1, "unit": "minutes" },
+  "retry": { "max_trys": 3, "delay": 20 },
+  "condition": {
+    "url": "https://api.github.com/repos/acme/library/commits/main",
+    "headers": { "Authorization": "Bearer {{GITHUB_TOKEN}}", "User-Agent": "edge-send" },
+    "expect": { "status": 200, "body": [{ "field": "sha", "is": "changed" }] }
+  },
+  "requests": [
+    {
+      "url": "https://api.github.com/repos/acme/app/actions/workflows/build.yml/dispatches",
+      "headers": { "Authorization": "Bearer {{GITHUB_TOKEN}}", "Accept": "application/vnd.github+json", "User-Agent": "edge-send" },
+      "body": "{\"ref\":\"main\",\"inputs\":{\"library\":\"{{condition.body.sha}}\"}}"
+    },
+    {
+      "url": "https://api.github.com/repos/acme/site/actions/workflows/deploy.yml/dispatches",
+      "headers": { "Authorization": "Bearer {{GITHUB_TOKEN}}", "Accept": "application/vnd.github+json", "User-Agent": "edge-send" },
+      "body": "{\"ref\":\"main\"}"
+    },
+    { "url": "https://chat.example.com/hooks/builds", "body": "{\"text\":\"library is at {{condition.body.sha}}\"}" }
+  ]
+}
+```
+
+This one asks every minute for the last commit of a repository and, each time it is another, starts two workflows and posts a message, the three at once.
+
+| Field | Required | Rule |
+|---|---|---|
+| `requests` | no | From 1 to 20 requests. Not together with `url`, `method`, `headers` or `body` of the send itself. A list of one is a send with one request |
+| `requests[].url` | yes | Same rule as `url` |
+| `requests[].method` | no | Default `POST` |
+| `requests[].headers` | no | Same rules as `headers`, for each request |
+| `requests[].body` | no | Text. Not with `GET`. The bodies of all the requests together take up to 64 KB |
+
+- Everything else is of the send, and so of all its requests: the schedule, the `timeout` (of each request), the `retry`, the `condition` (asked once per run, whatever the number of requests) and `on_failure_url`.
+- **A run is a success when every request was answered with 2xx.** If some fail, the next attempt makes only those: a request already answered is not made again in that run. If the attempts run out, the run failed, and `on_failure_url` is told which requests did (`failed_requests`).
+- Each request carries `X-Edge-Send-Request`: its place in the list, from 0. The [history](#routes) has one entry per request made, with that same number in `request`.
+- Credentials (`{{NAME}}`) and pieces of the condition's answer (`{{condition.…}}`) work in the headers and the body of every request.
+- `GET /sends/:id` shows the list in `requests` (`null` in a send with one request). `url`, `method`, `headers` and `body` are always there too: in a send with several requests they repeat the first one. The list of sends shows that first address and `request_count`, and the search looks at that address only. `last_status_code` is the status of the first request that failed in the last attempt, or of the first request when none failed.
+- A send registered without `requests` is what it always was: nothing changes for it.
 
 ### Recurrence
 
@@ -216,15 +265,15 @@ Instead of writing a token in every send, register it once under **Credenciais**
 - Names: capital letters, digits and `_`, starting with a letter, up to 64 characters. Text that does not have this form, such as `{{name}}`, is sent as it is.
 - Registering or editing a send that uses a credential that does not exist is refused (400).
 - If the credential is deleted later, the attempt fails **without making the request**, and the history says which credential is missing. The retry rules apply as usual.
-- The swap works in `headers` and `body`, of the send and of its [condition](#condition), not in the addresses (`url`).
+- The swap works in `headers` and `body`, of the send, of each of its [requests](#several-requests) and of its [condition](#condition), not in the addresses (`url`).
 - The value goes into the body as it is: inside JSON, a value with quotes or backslashes would break the JSON. Common tokens do not have those characters.
 
 ## What the destination receives
 
-- The registered request, plus three headers: `X-Edge-Send-Id`, `X-Edge-Send-Run` (the number of the run, from 0) and `X-Edge-Send-Attempt` (the attempt, from 1).
-- **Delivery is at least once**: in rare cases the same attempt may arrive twice. Use those three headers to recognize the repetition.
+- The registered request, plus four headers: `X-Edge-Send-Id`, `X-Edge-Send-Run` (the number of the run, from 0), `X-Edge-Send-Request` (which request of the send, from 0: always 0 in a send with one) and `X-Edge-Send-Attempt` (the attempt, from 1).
+- **Delivery is at least once**: in rare cases the same attempt may arrive twice. Use those headers to recognize the repetition.
 - **Success** is any 2xx answer. Another status, a network error or a timeout counts as a failure. A redirect (3xx) is not followed and counts as a failure.
-- `on_failure_url` receives `{"id", "attempts", "last_status_code", "failed_at"}`, once per failed run. If that call itself fails, it is not tried again.
+- `on_failure_url` receives `{"id", "attempts", "last_status_code", "failed_at"}`, once per failed run. From a send with [several requests](#several-requests) it also receives `failed_requests`, the places of the ones that failed (`[1, 2]`), and `last_status_code` is of the first of them. If that call itself fails, it is not tried again.
 
 ## Routes
 
@@ -249,4 +298,5 @@ Dates go in and come out as Unix seconds. Every error has the form `{"error": {"
 - **Filters**: `status` is one of the [states](#states); `recurring` is `true` or `false`.
 - **Pagination**: `limit` from 1 to 200 (default 50). When there is more, the answer has `next_cursor`: send it as `cursor` to get the next page. There is no total and no "go to page N", on purpose: counting or skipping millions of rows is what would make the list slow.
 - **Editing** (`PATCH`): send only what changes. Sending `time` or `recurrence` starts the schedule over; without them, the send keeps waiting for the run it was already waiting for. In `headers`, the object sent replaces the previous one; to keep a stored value without typing it again, send `"********"` for it. A `condition` sent replaces the previous one whole (`null` removes it), and its headers take `"********"` the same way.
-- Each attempt in the history has `send_id`, `run`, `attempt`, `scheduled_at`, `started_at`, `duration_ms`, `status_code`, `error` and `response_body` (the first 4 KB of the answer). For a send with a [condition](#condition) there is also `skipped` (true when the condition held the run back: `attempt` is 0 and no request was made), `condition_status_code` (what the check answered) and `condition` (what came of it, in Portuguese, for people).
+- **Editing the requests**: a send with one request is edited by `url`, `method`, `headers` and `body`, as always. A send with several is edited by `requests`, which replaces the list whole; sending one of those four fields to it, without `requests`, is refused. `requests` on a send with one request turns it into one with several, and `"requests": null` goes back to one, the first. In a list, `"********"` keeps the value stored for a request **to the same address**: a request whose address is new needs its header values written.
+- Each attempt in the history has `send_id`, `run`, `request` (which request of the send it was of, from 0), `attempt`, `scheduled_at`, `started_at`, `duration_ms`, `status_code`, `error` and `response_body` (the first 4 KB of the answer). For a send with a [condition](#condition) there is also `skipped` (true when the condition held the run back: `attempt` is 0 and no request was made), `condition_status_code` (what the check answered) and `condition` (what came of it, in Portuguese, for people).

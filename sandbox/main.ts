@@ -13,7 +13,8 @@ import { openIndex } from "./store.ts";
  *
  * A send is a request (address, headers, body) registered to be made at a
  * time, tried again when it fails, and repeated if it recurs: every 2 hours,
- * every day, every week. It may have a condition: another request, asked
+ * every day, every week. It may hold several requests, each to its own address,
+ * all made at the same time in each run. It may have a condition: another request, asked
  * first, with the answer expected of it (status, headers, body), which says whether the send goes out. How to set it up is in README.md; the API
  * is in docs/api.md.
  *

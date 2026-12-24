@@ -6,7 +6,7 @@ import type { Ctx } from "./http.ts";
 import { empty, fail, json, readBody, seconds } from "./http.ts";
 import { arm, LATE_START_MS, schedule } from "./runner.ts";
 import { erase, FINAL, insertIndex, loadState, RETENTION_MS, save, sendDb, STATUSES, view, type State, type Status } from "./store.ts";
-import { checkSpec, ID, MASK, type Spec } from "./validate.ts";
+import { checkSpec, ID, MASK, TARGET_FIELDS, targets, type Spec, type Target } from "./validate.ts";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -23,6 +23,27 @@ function unmask(headers: Record<string, unknown>, storedHeaders: Record<string, 
     kept[name] = value === MASK ? stored.get(name.toLowerCase()) : value;
   }
   return { headers: kept };
+}
+
+/**
+ * The same for the list of requests of a send. A mask in a request stands for the value stored
+ * for a request to the same address (the one in the same place, if it is one of them): a value
+ * never goes on to another address because the list moved. `field` is where the header is.
+ */
+function unmaskAll(requests: unknown[], stored: Target[]): { requests: unknown[] } | { unknown: string; field: string } {
+  const kept: unknown[] = [];
+  for (const [place, entry] of requests.entries()) {
+    if (!isObject(entry) || !isObject(entry.headers)) {
+      kept.push(entry);
+      continue;
+    }
+    const same = (one: Target | undefined) => one !== undefined && URL.canParse(String(entry.url)) && new URL(String(entry.url)).href === one.url;
+    const from = same(stored[place]) ? stored[place] : stored.find(same);
+    const headers = unmask(entry.headers, from?.headers ?? {});
+    if ("unknown" in headers) return { unknown: headers.unknown, field: `requests.${place}.headers` };
+    kept.push({ ...entry, headers: headers.headers });
+  }
+  return { requests: kept };
 }
 
 // The API. Every route asks Chancela who is calling (auth.ts): reading needs
@@ -57,13 +78,18 @@ const BAD_CURSOR = () => fail(400, "invalid_request", "cursor inválido: use o n
 
 type IndexRow = {
   id: string; url: string; method: string; status: Status; next_run: number | null; recurring: number; every: number | null; unit: string | null;
-  created_by: string; created_at: number; finished_at: number | null; last_status_code: number | null; comment: string;
+  created_by: string; created_at: number; finished_at: number | null; last_status_code: number | null; comment: string; requests: number;
 };
 
 export function sendRoutes(server: Server, ctx: Ctx): void {
   /** The answer for a send that refers to credentials nobody registered, or null when all exist. */
   async function unknownCredentials(spec: Spec): Promise<Response | null> {
-    for (const [prefix, part] of [["", spec], ["condition.", spec.condition]] as const) {
+    const all = targets(spec);
+    const parts: [string, Pick<Target, "headers" | "body"> | null | undefined][] = [
+      ...all.map((one, place): [string, Target] => [spec.more?.length ? `requests.${place}.` : "", one]),
+      ["condition.", spec.condition],
+    ];
+    for (const [prefix, part] of parts) {
       if (!part) continue;
       const absent = await missing(ctx, placeholders([...Object.values(part.headers), part.body]));
       if (absent.length === 0) continue;
@@ -157,7 +183,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
 
     // One row more than asked tells whether there is a next page, without counting anything.
     const rows = await ctx.index.query<IndexRow>(
-      `SELECT id, url, method, status, next_run, recurring, every, unit, created_by, created_at, finished_at, last_status_code, comment
+      `SELECT id, url, method, status, next_run, recurring, every, unit, created_by, created_at, finished_at, last_status_code, comment, requests
        FROM sends ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC, id DESC LIMIT ?`,
       ...params, limit + 1,
     );
@@ -167,7 +193,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
       sends: page.map((row) => ({
         id: row.id, url: row.url, method: row.method, status: row.status, next_run: seconds(row.next_run),
         recurrence: row.recurring ? { every: row.every, unit: row.unit } : null,
-        created_by: row.created_by, created_at: seconds(row.created_at), finished_at: seconds(row.finished_at), last_status_code: row.last_status_code, comment: row.comment,
+        created_by: row.created_by, created_at: seconds(row.created_at), finished_at: seconds(row.finished_at), last_status_code: row.last_status_code, comment: row.comment, request_count: row.requests,
       })),
       next_cursor: rows.length > limit && last ? encode([last.created_at, last.id]) : null,
     });
@@ -190,11 +216,27 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     if (body.id !== undefined && body.id !== id) return fail(400, "invalid_request", "O id não pode ser alterado.", { id: "O id não pode ser alterado." });
 
     const noValue = (field: string, name: string) => fail(400, "invalid_request", "Há campos inválidos.", { [field]: `O header "${name.slice(0, 40)}" não tem valor guardado: informe o valor.` });
+    // The requests are edited the way they were registered: a send with one, by `url`, `method`, `headers` and `body`;
+    // one with several, by `requests`, which replaces the list whole. `requests` null goes back to one request, the first.
+    const listed = Array.isArray(body.requests);
+    const several = Boolean(state.spec.more?.length);
+    if (several && !("requests" in body)) {
+      const loose = TARGET_FIELDS.filter((key) => key in body);
+      if (loose.length > 0) {
+        return fail(400, "invalid_request", "Há campos inválidos.", Object.fromEntries(loose.map((key) => [key, "Este disparo tem várias requisições: edite a lista em requests, ou mande requests: null para ficar só com uma."])));
+      }
+    }
     let headers = body.headers;
-    if (isObject(headers)) {
+    if (isObject(headers) && !listed) {
       const kept = unmask(headers, state.spec.headers);
       if ("unknown" in kept) return noValue("headers", kept.unknown);
       headers = kept.headers;
+    }
+    let requests = body.requests;
+    if (Array.isArray(requests)) {
+      const kept = unmaskAll(requests, targets(state.spec));
+      if ("unknown" in kept) return noValue(kept.field, kept.unknown);
+      requests = kept.requests;
     }
     // The condition is replaced whole, like the headers; only its header values can be kept by the mask.
     let condition = body.condition;
@@ -203,8 +245,14 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
       if ("unknown" in kept) return noValue("condition.headers", kept.unknown);
       condition = { ...condition, headers: kept.headers };
     }
-    const current: Record<string, unknown> = { ...state.spec, time: seconds(state.anchor) };
-    const checked = checkSpec({ ...current, ...body, ...(headers === undefined ? {} : { headers }), ...(condition === undefined ? {} : { condition }), id: undefined });
+    const { more: _more, ...one } = state.spec;
+    const current: Record<string, unknown> = { ...one, time: seconds(state.anchor) };
+    // What the send has of one shape does not go on to the other: a list sent replaces the single request, and the other way around.
+    if (listed || (several && !("requests" in body))) {
+      for (const key of TARGET_FIELDS) delete current[key];
+      if (!listed) current.requests = targets(state.spec);
+    }
+    const checked = checkSpec({ ...current, ...body, ...(headers === undefined ? {} : { headers }), ...(requests === undefined ? {} : { requests }), ...(condition === undefined ? {} : { condition }), id: undefined });
     if ("fields" in checked) return fail(400, "invalid_request", "Há campos inválidos.", checked.fields);
 
     const spec: Spec = checked.spec;
@@ -217,6 +265,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     if (JSON.stringify(spec.condition ?? null) !== JSON.stringify(state.spec.condition ?? null)) state.seen = null;
     state.passed = null;
     state.values = null;
+    state.done = null; // the requests may be others: a retry makes them all
     state.spec = spec;
     state.rev++;
     if (rescheduled) {
@@ -255,6 +304,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     state.status = "pausado";
     state.next_run = null;
     state.attempt = 0;
+    state.done = null;
     state.rev++;
     await save(ctx, db, state);
     await arm(ctx, state);
@@ -284,9 +334,9 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     const found = await find(id);
     if (found instanceof Response) return found;
 
-    type Row = { seq: number; run: number; attempt: number; scheduled_at: number; started_at: number; duration_ms: number; status_code: number | null; error: string | null; response_body: string | null; skipped: number; condition_status_code: number | null; condition: string | null };
+    type Row = { seq: number; run: number; request: number; attempt: number; scheduled_at: number; started_at: number; duration_ms: number; status_code: number | null; error: string | null; response_body: string | null; skipped: number; condition_status_code: number | null; condition: string | null };
     const rows = await found.db.query<Row>(
-      `SELECT seq, run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body, skipped, condition_status_code, condition
+      `SELECT seq, run, request, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body, skipped, condition_status_code, condition
        FROM executions WHERE started_at >= ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
       Date.now() - RETENTION_MS, before ? (before[0] as number) : Number.MAX_SAFE_INTEGER, limit + 1,
     );

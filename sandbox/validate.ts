@@ -7,12 +7,20 @@ export type Unit = "minutes" | "hours" | "days" | "weeks";
 export type Recurrence = { every: number; unit: Unit; end_time: number | null; max_runs: number | null };
 export type Retry = { max_trys: number; delay: number; backoff: "fixed" | "exponential" };
 
-/** A send as registered. Times are Unix seconds, as in the API. */
+/** One request to a destination. */
+export type Target = { url: string; method: Method; headers: Record<string, string>; body: string | null };
+
+/**
+ * A send as registered. Times are Unix seconds, as in the API. `url`, `method`, `headers`
+ * and `body` are its request, or the first of them when it has several (`more`).
+ */
 export type Spec = {
   url: string;
   method: Method;
   headers: Record<string, string>;
   body: string | null;
+  /** The requests after the first: every run makes them all, at the same time. Null: the send has one request. Absent in sends stored before it existed. */
+  more?: Target[] | null;
   /** When the first run happens. Null: as soon as it was registered. */
   time: number | null;
   recurrence: Recurrence | null;
@@ -90,6 +98,8 @@ export const MAX_BODY = 64 * 1024;
 export const MAX_TIMEOUT = 300;
 export const MAX_TRYS = 20;
 export const MAX_COMMENT = 500;
+/** How many requests one send may make in a run. With the condition and the failure notice, it stays under the 50 outbound calls a request may make on Cloudflare's free plan. */
+export const MAX_REQUESTS = 20;
 const MAX_DELAY = 24 * 60 * 60;
 const MAX_HEADERS = 50;
 const MAX_HEADERS_BYTES = 16 * 1024;
@@ -97,7 +107,9 @@ const MAX_TIME = 4_102_444_800; // the year 2100: anything later is a mistake (m
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
 /** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
 const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
-const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
+const FIELDS = ["id", "url", "method", "headers", "body", "requests", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
+/** What says where a request goes and what it carries: the fields of a send with one request, and of each entry of `requests`. */
+export const TARGET_FIELDS = ["url", "method", "headers", "body"] as const;
 const CONDITION_FIELDS = ["url", "method", "headers", "body", "on", "expect"];
 
 /** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
@@ -132,7 +144,7 @@ export function publicHttps(text: unknown): string | null {
 
 const BAD_URL = "Use um endereço https:// público (sem usuário e senha, e nada de localhost ou IP de rede interna).";
 
-function checkHeaders(value: unknown, fields: Fields, key = "headers"): Record<string, string> {
+function checkHeaders(value: unknown, fields: Fields, key: string): Record<string, string> {
   if (value === undefined || value === null) return {};
   if (!isObject(value)) {
     fields[key] = "Deve ser um objeto de texto para texto, como {\"Authorization\": \"Bearer …\"}.";
@@ -289,6 +301,55 @@ function checkCondition(value: unknown, fields: Fields): Condition | null {
   return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), on: on as Condition["on"], expect };
 }
 
+/** The requests of a send, in order: the first, and the ones after it. */
+export const targets = (spec: Spec): Target[] => [{ url: spec.url, method: spec.method, headers: spec.headers, body: spec.body }, ...(spec.more ?? [])];
+
+/** One request: of the send itself (`at` is "") or of its list (`at` is "requests.0." and so on). */
+function checkTarget(input: Record<string, unknown>, fields: Fields, at: string): Target {
+  const url = publicHttps(input.url);
+  if (input.url === undefined || input.url === null || input.url === "") fields[`${at}url`] = "Informe o endereço de destino.";
+  else if (!url) fields[`${at}url`] = BAD_URL;
+
+  const method = typeof input.method === "string" ? input.method.toUpperCase() : (input.method ?? "POST");
+  if (!(METHODS as readonly unknown[]).includes(method)) fields[`${at}method`] = `Use ${METHODS.join(", ")}.`;
+
+  const headers = checkHeaders(input.headers, fields, `${at}headers`);
+
+  const body = input.body ?? null;
+  if (body !== null && typeof body !== "string") fields[`${at}body`] = "Deve ser um texto. Para enviar JSON, mande o JSON já como texto.";
+  else if (body !== null && bytes(body) > MAX_BODY) fields[`${at}body`] = "O corpo passa de 64 KB.";
+  else if (body !== null && body !== "" && method === "GET") fields[`${at}body`] = "Uma requisição GET não leva corpo.";
+
+  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null) };
+}
+
+/**
+ * The requests of a send: the one written in the send itself (`url`, `method`, `headers`, `body`),
+ * or the list in `requests`, never both.
+ */
+function checkTargets(input: Record<string, unknown>, fields: Fields): Target[] {
+  const listed = input.requests ?? null;
+  if (listed === null) return [checkTarget(input, fields, "")];
+  for (const key of TARGET_FIELDS) {
+    if (input[key] !== undefined && input[key] !== null) fields[key] = "Com requests, este campo vai em cada requisição da lista, não no disparo.";
+  }
+  if (!Array.isArray(listed) || listed.length < 1 || listed.length > MAX_REQUESTS) {
+    fields.requests = `Deve ser uma lista de 1 a ${MAX_REQUESTS} requisições, como [{"url": "https://…", "method": "POST"}].`;
+    return [];
+  }
+  const all = listed.flatMap((entry: unknown, index) => {
+    if (!isObject(entry)) {
+      fields[`requests.${index}`] = "Deve ser um objeto como {\"url\": \"https://…\", \"method\": \"POST\"}.";
+      return [];
+    }
+    for (const key of Object.keys(entry)) if (!(TARGET_FIELDS as readonly string[]).includes(key)) fields[`requests.${index}.${key}`] = "Campo desconhecido.";
+    return [checkTarget(entry, fields, `requests.${index}.`)];
+  });
+  // Together they fit where one body fits: the send is stored, and read by the API, as one piece.
+  if (all.reduce((size, one) => size + (typeof one.body === "string" ? bytes(one.body) : 0), 0) > MAX_BODY) fields.requests = "Os corpos das requisições somam mais de 64 KB.";
+  return all;
+}
+
 /**
  * Checks everything but the `id`. Returns the send with the defaults filled
  * in, or the message for each field that is wrong.
@@ -297,19 +358,7 @@ export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fi
   const fields: Fields = {};
   for (const key of Object.keys(input)) if (!FIELDS.includes(key)) fields[key] = "Campo desconhecido.";
 
-  const url = publicHttps(input.url);
-  if (input.url === undefined || input.url === null || input.url === "") fields.url = "Informe o endereço de destino.";
-  else if (!url) fields.url = BAD_URL;
-
-  const method = typeof input.method === "string" ? input.method.toUpperCase() : (input.method ?? "POST");
-  if (!(METHODS as readonly unknown[]).includes(method)) fields.method = `Use ${METHODS.join(", ")}.`;
-
-  const headers = checkHeaders(input.headers, fields);
-
-  const body = input.body ?? null;
-  if (body !== null && typeof body !== "string") fields.body = "Deve ser um texto. Para enviar JSON, mande o JSON já como texto.";
-  else if (body !== null && bytes(body) > MAX_BODY) fields.body = "O corpo passa de 64 KB.";
-  else if (body !== null && body !== "" && method === "GET") fields.body = "Uma requisição GET não leva corpo.";
+  const all = checkTargets(input, fields);
 
   const time = input.time ?? null;
   if (time !== null && !whole(time, 1, MAX_TIME)) fields.time = "Informe a data em Unix, em segundos (UTC).";
@@ -332,13 +381,12 @@ export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fi
 
   const condition = checkCondition(input.condition, fields);
 
-  if (Object.keys(fields).length > 0) return { fields };
+  const [first, ...more] = all;
+  if (Object.keys(fields).length > 0 || !first) return { fields };
   return {
     spec: {
-      url: url as string,
-      method: method as Method,
-      headers,
-      body: body === "" ? null : (body as string | null),
+      ...first,
+      more: more.length > 0 ? more : null,
       time: time as number | null,
       recurrence,
       timeout: timeout as number,

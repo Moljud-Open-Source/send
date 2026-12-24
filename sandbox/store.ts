@@ -1,8 +1,8 @@
-import type { Database, Databases } from "../deps/databases.ts";
+import type { Database, Databases, SqlParam } from "../deps/databases.ts";
 import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { sha256 } from "./ids.ts";
-import { MASK, type Condition, type Is, type Spec } from "./validate.ts";
+import { MASK, targets, type Condition, type Is, type Spec } from "./validate.ts";
 
 // Where a send lives.
 //
@@ -11,7 +11,8 @@ import { MASK, type Condition, type Is, type Spec } from "./validate.ts";
 //   it is shared, so a million sends are a million small databases.
 // - The index, one database for all: one row per send with what the list
 //   shows and filters by. It never holds headers or body. `sends_search` is
-//   the search by a piece of the id, of the address or of the comment.
+//   the search by a piece of the id, of the address or of the comment. Of a
+//   send with several requests it holds the first address, and how many they are.
 //
 // The send's own database is written first. If the index cannot be written,
 // the send is marked `stale` and the index is brought up to date the next
@@ -50,6 +51,8 @@ export type State = {
   passed?: number | null;
   /** What the condition of the `passed` run answered: what each `{{condition.…}}` becomes in its delivery and in its retries, by what comes after `condition.`. */
   values?: Record<string, string> | null;
+  /** Which requests of the current run were already answered with success, by their place in the send: a retry is only of the others. Absent or null: none yet. */
+  done?: number[] | null;
   /** Grows with every change made through the API, so a delivery in flight notices it. */
   rev: number;
   /** The index does not yet show this state. */
@@ -58,6 +61,8 @@ export type State = {
 
 export type Execution = {
   run: number;
+  /** Which request of the send this attempt was of, by its place, from 0. */
+  request: number;
   attempt: number;
   scheduled_at: number;
   started_at: number;
@@ -108,6 +113,8 @@ const INDEX_MIGRATIONS = [
   "CREATE TRIGGER sends_search_insert AFTER INSERT ON sends BEGIN INSERT INTO sends_search (rowid, id, url, comment) VALUES (new.n, new.id, new.url, new.comment); END",
   "CREATE TRIGGER sends_search_delete AFTER DELETE ON sends BEGIN DELETE FROM sends_search WHERE rowid = old.n; END",
   "CREATE TRIGGER sends_search_update AFTER UPDATE OF url, comment ON sends BEGIN UPDATE sends_search SET url = new.url, comment = new.comment WHERE rowid = new.n; END",
+  // How many requests the send makes in each run. `url` and `method` are of the first.
+  "ALTER TABLE sends ADD COLUMN requests INTEGER NOT NULL DEFAULT 1",
 ];
 
 const SEND_MIGRATIONS = [
@@ -128,6 +135,8 @@ const SEND_MIGRATIONS = [
   "ALTER TABLE executions ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE executions ADD COLUMN condition_status_code INTEGER",
   "ALTER TABLE executions ADD COLUMN condition TEXT",
+  // A send with several requests: which of them each attempt was of.
+  "ALTER TABLE executions ADD COLUMN request INTEGER NOT NULL DEFAULT 0",
 ];
 
 export function openIndex(databases: Databases): Database {
@@ -162,7 +171,7 @@ export function renewed(state: State): State {
   }
   const piece = `{{condition.${field === null || old.when === "status" ? "body" : `body.${field}`}}}`;
   const named = (text: string) => text.replaceAll("{{condition}}", piece);
-  const { spec } = state;
+  const { spec } = state; // a send from that time has one request
   return {
     ...state,
     spec: {
@@ -186,14 +195,14 @@ const indexValues = (state: State) =>
   [
     state.spec.url, state.spec.method, state.status, state.next_run, state.spec.recurrence !== null,
     state.spec.recurrence?.every ?? null, state.spec.recurrence?.unit ?? null, state.finished_at, state.last_status_code,
-    state.spec.comment ?? "",
+    state.spec.comment ?? "", 1 + (state.spec.more?.length ?? 0),
   ] as const;
 
 /** Adds the send to the index. False when the id is already there. */
 export async function insertIndex(ctx: Ctx, state: State): Promise<boolean> {
   const rows = await ctx.index.query(
-    `INSERT OR IGNORE INTO sends (id, url, method, status, next_run, recurring, every, unit, finished_at, last_status_code, comment, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    `INSERT OR IGNORE INTO sends (id, url, method, status, next_run, recurring, every, unit, finished_at, last_status_code, comment, requests, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     state.id, ...indexValues(state), state.created_by, state.created_at,
   );
   return rows.length > 0;
@@ -205,7 +214,7 @@ export async function save(ctx: Ctx, db: Database, state: State): Promise<void> 
   await write();
   try {
     await ctx.index.query(
-      "UPDATE sends SET url = ?, method = ?, status = ?, next_run = ?, recurring = ?, every = ?, unit = ?, finished_at = ?, last_status_code = ?, comment = ? WHERE id = ?",
+      "UPDATE sends SET url = ?, method = ?, status = ?, next_run = ?, recurring = ?, every = ?, unit = ?, finished_at = ?, last_status_code = ?, comment = ?, requests = ? WHERE id = ?",
       ...indexValues(state), state.id,
     );
     if (!state.stale) return;
@@ -218,16 +227,18 @@ export async function save(ctx: Ctx, db: Database, state: State): Promise<void> 
   await write();
 }
 
-/** Records one attempt and drops the ones older than 30 days. */
-export async function record(db: Database, execution: Execution): Promise<void> {
+/** Records the attempts made together, one per request, and drops the ones older than 30 days. */
+export async function record(db: Database, ...executions: Execution[]): Promise<void> {
+  const [first] = executions;
+  if (!first) return;
   await db.batch([
-    [
-      `INSERT INTO executions (run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body, skipped, condition_status_code, condition)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      execution.run, execution.attempt, execution.scheduled_at, execution.started_at, execution.duration_ms,
+    ...executions.map((execution): [string, ...SqlParam[]] => [
+      `INSERT INTO executions (run, request, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body, skipped, condition_status_code, condition)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      execution.run, execution.request, execution.attempt, execution.scheduled_at, execution.started_at, execution.duration_ms,
       execution.status_code, execution.error, execution.response_body, execution.skipped, execution.condition_status_code, execution.condition,
-    ],
-    ["DELETE FROM executions WHERE started_at < ?", execution.started_at - RETENTION_MS],
+    ]),
+    ["DELETE FROM executions WHERE started_at < ?", first.started_at - RETENTION_MS],
   ]);
 }
 
@@ -239,7 +250,11 @@ export async function erase(ctx: Ctx, db: Database, id: string): Promise<void> {
 
 const masked = (headers: Record<string, string>) => Object.fromEntries(Object.keys(headers).map((name) => [name, MASK]));
 
-/** A send as the API shows it. Header values are never shown. */
+/**
+ * A send as the API shows it. Header values are never shown. `url`, `method`, `headers` and
+ * `body` are always there, for whoever reads only them: of a send with several requests,
+ * they are the first, and `requests` has them all.
+ */
 export function view(state: State) {
   const condition = state.spec.condition ?? null;
   return {
@@ -248,6 +263,7 @@ export function view(state: State) {
     method: state.spec.method,
     headers: masked(state.spec.headers),
     body: state.spec.body,
+    requests: state.spec.more?.length ? targets(state.spec).map((one) => ({ ...one, headers: masked(one.headers) })) : null,
     time: seconds(state.anchor),
     recurrence: state.spec.recurrence,
     timeout: state.spec.timeout,

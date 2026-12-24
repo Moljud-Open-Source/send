@@ -240,6 +240,8 @@ td.url{max-width:380px;overflow-wrap:anywhere}
 .fld>.stack:not(:empty){margin-bottom:8px}
 .rule-row .sub2{flex:none;font-size:13px;color:var(--ink-2)}
 .rules{margin:4px 0 0;padding-left:18px}
+.request{display:flex;flex-direction:column;gap:12px;min-width:0;padding:12px;border:1px solid var(--line);border-radius:10px}
+.request-to{grid-template-columns:minmax(110px,150px) minmax(0,1fr)}
 .hdr-row{display:flex;gap:8px;margin-bottom:8px}
 .hdr-row input{flex:1;min-width:0;height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:13px/1 var(--f-mono)}
 .kv{display:grid;grid-template-columns:minmax(120px,max-content) minmax(0,1fr);gap:8px 18px;margin:0;font-size:14px}
