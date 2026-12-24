@@ -252,3 +252,7 @@ td.url{max-width:380px;overflow-wrap:anywhere}
 tr.more td{background:var(--bg)}
 tr.click{cursor:pointer}
 @media (max-width:640px){.kv{grid-template-columns:1fr;gap:2px 0}.kv dd{margin-bottom:8px}}
+.batch{display:flex;flex-direction:column;gap:8px;max-height:50vh;overflow-y:auto}
+.batch>div{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:14px}
+.batch .id{font-family:var(--f-mono);overflow-wrap:anywhere}
+.batch .note{flex-basis:100%}

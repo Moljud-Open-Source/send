@@ -149,6 +149,7 @@ const blank = (title, text, ...more) => h("div", { class: "blank" }, h("b", null
 /** What defines a send: what POST /sends takes. The rest of what the API shows is its state. */
 const SCHEMA = ["id", "url", "method", "headers", "body", "requests", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
 const MAX_IMPORT = 1024 * 1024;
+const MAX_BATCH = 200; // how many sends one batch file may have
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Downloads the definition of a send as a JSON file. Header values come masked, as the API shows them. */
@@ -211,6 +212,81 @@ async function importFile(file) {
   toast(blanks ? "JSON importado. Preencha os valores dos headers: eles não vão no arquivo." : "JSON importado. Confira os campos e cadastre.");
 }
 
+/** One send of a batch file as `POST /sends` takes it, or the reason it cannot be registered as it is. */
+function batchItem(data) {
+  if (!isObject(data)) return { id: "", why: "Não é um objeto com os campos de um disparo." };
+  const id = typeof data.id === "string" ? data.id : "";
+  // Like an export: a send with several requests is defined by its list, and what the API shows of its state is left out.
+  const own = Array.isArray(data.requests) ? ["url", "method", "headers", "body"] : ["requests"];
+  const body = Object.fromEntries(SCHEMA.filter((key) => key in data && !own.includes(key)).map((key) => [key, data[key]]));
+  // Nobody is there to type a masked value again, and sent as it is the mask would become the header's value.
+  const parts = [...(Array.isArray(body.requests) ? body.requests : [body]), body.condition].filter(isObject);
+  if (parts.some((one) => isObject(one.headers) && Object.values(one.headers).includes(MASK))) {
+    return { id, why: `Tem header com o valor mascarado (${MASK}): escreva o valor, ou use uma credencial como {{NOME}}.` };
+  }
+  return { id, body };
+}
+
+/**
+ * Reads a JSON file that is a list of sends and, once confirmed, registers them one by one with `POST /sends`.
+ * One that is refused does not stop the others: at the end, the modal says what happened to each.
+ */
+async function importBatch(file) {
+  if (!file) return;
+  if (file.size > MAX_IMPORT) return toast("Arquivo grande demais: o limite é 1 MB.");
+  let list = null;
+  try {
+    list = JSON.parse(await file.text());
+  } catch {
+    return toast("O arquivo não é um JSON válido.");
+  }
+  if (!Array.isArray(list) || list.length === 0) return toast("O JSON deve ser uma lista de disparos: [{ … }, { … }].");
+  if (list.length > MAX_BATCH) return toast(`Disparos demais em um arquivo: o limite é ${MAX_BATCH}.`);
+  const items = list.map(batchItem);
+  const seen = new Set();
+  for (const item of items) {
+    if (item.body && item.id && seen.has(item.id)) Object.assign(item, { body: null, why: "Este id aparece mais de uma vez no arquivo." });
+    seen.add(item.id);
+  }
+
+  closeModal();
+  const text = h("p", { class: "note" }, `O arquivo tem ${items.length} ${items.length === 1 ? "disparo" : "disparos"}. Cada um é cadastrado como está no arquivo, sem passar pelo formulário. Um id que já existe não é alterado.`);
+  const rows = h("div", { class: "batch", hidden: true });
+  const cancel = h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancelar");
+  const go = h("button", { class: "btn primary", type: "button", onclick: async () => {
+    const mine = modal;
+    go.hidden = cancel.hidden = true;
+    rows.hidden = false;
+    let made = 0;
+    for (const [place, item] of items.entries()) {
+      // Closed with Esc in the middle: the rest of the file is not registered.
+      if (modal !== mine) return toast(`Importação interrompida: ${made} de ${items.length} cadastrados.`);
+      text.textContent = `Cadastrando ${place + 1} de ${items.length}…`;
+      let kind = "bad";
+      let said = item.why;
+      if (item.body) {
+        const result = await call("POST", "/sends", item.body);
+        const fields = Object.entries(result.error?.fields ?? {});
+        if (result.ok) [kind, said, made] = ["ok", "Cadastrado", made + 1];
+        else if (result.status === 409) [kind, said] = ["warn", "Já existe: não foi alterado."];
+        else said = fields.length > 0 ? fields.map(([name, message]) => `${name}: ${message}`).join(" ") : problem(result);
+      }
+      rows.append(h("div", null, h("span", { class: "id" }, item.id || `(item ${place + 1}, sem id)`), pill(kind === "ok" ? "Cadastrado" : kind === "warn" ? "Já existe" : "Recusado", kind), kind === "bad" && h("span", { class: "note" }, said)));
+      rows.lastChild.scrollIntoView({ block: "nearest" });
+    }
+    text.textContent = `${made} de ${items.length} ${items.length === 1 ? "disparo cadastrado" : "disparos cadastrados"}.${made < items.length ? " Corrija os recusados no arquivo e importe de novo: os que já existem são deixados como estão." : ""}`;
+    cancel.textContent = "Fechar";
+    cancel.hidden = false;
+    cancel.focus();
+    if (!location.hash || location.hash === "#/") drawList();
+  } }, `Cadastrar ${items.length}`);
+  const box = h("div", { class: "modal", role: "dialog", ariaModal: "true" }, h("h2", null, "Importar disparos em lote"), text, rows, h("div", { class: "actions" }, h("span", { class: "grow" }), cancel, go));
+  // Not closed by a click outside: the report of what was registered would be lost.
+  modal = h("div", { class: "overlay" }, box);
+  $("modals").append(modal);
+  go.focus();
+}
+
 // ---- The list ----
 
 async function drawList() {
@@ -241,9 +317,16 @@ async function drawList() {
     options.map(([value, text]) => h("option", { value, selected: L[key] === value }, text)));
   const filtered = L.q || L.status || L.recurring;
 
+  const batch = h("input", { type: "file", accept: ".json,application/json", hidden: true, ariaLabel: "Arquivo JSON com a lista de disparos", onchange: () => {
+    const [file] = batch.files;
+    batch.value = ""; // the same file can be chosen again, once corrected
+    importBatch(file);
+  } });
   const head = h("div", { class: "head" },
     h("div", null, h("h2", null, "Disparos"), h("p", { class: "lead" }, "Requisições HTTPS agendadas: cada uma é enviada no seu horário, repetida em caso de falha e, se for recorrente, de tempos em tempos.")),
-    h("div", { class: "actions" }, h("a", { class: "btn", href: "#/credenciais" }, "Credenciais"), h("a", { class: "btn primary w", href: "#/novo" }, icon("plus"), "Novo disparo")));
+    h("div", { class: "actions" }, batch, h("a", { class: "btn", href: "#/credenciais" }, "Credenciais"),
+      h("button", { class: "btn w", type: "button", title: "Cadastrar vários disparos de uma vez, a partir de um JSON que é uma lista deles", onclick: () => batch.click() }, "Importar disparos em lote"),
+      h("a", { class: "btn primary w", href: "#/novo" }, icon("plus"), "Novo disparo")));
   const filters = h("div", { class: "filters" },
     search,
     select("status", "Estado", [["", "Todos os estados"], ...Object.entries(STATES).map(([value, [text]]) => [value, text])]),
