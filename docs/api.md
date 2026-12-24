@@ -44,6 +44,7 @@ curl -X POST https://YOUR-EDGE-SEND/sends \
 | `retry.backoff` | no | `fixed` or `exponential` (the wait doubles at each attempt). Default `fixed` |
 | `on_failure_url` | no | Receives a `POST` when a run uses up its attempts |
 | `comment` | no | Free text saying what this id is, up to 500 characters. Shown in the list and in the detail, and found by the search |
+| `condition` | no | Another request, asked before each run: the send only goes out when its answer meets a rule. See [Condition](#condition) |
 
 Unknown fields are refused, so a typo does not go by in silence.
 
@@ -68,6 +69,50 @@ Unknown fields are refused, so a typo does not go by in silence.
 - A retry that would fall at the time of the next run, or after it, is not made: the late run ends as failed and the next one runs on time.
 - A recurring send registered with a `time` in the past starts at the next time of its grid; the earlier runs are not made. (A time missed by less than 1 minute is still made, late.) A single send with a `time` in the past goes out at once.
 - Pausing removes the schedule. Resuming schedules the next future time of the grid: what was missed while paused is not recovered.
+
+### Condition
+
+A send with a `condition` asks another address first, and goes out only when the answer meets the rule. It is what chains sends to what happens elsewhere: call a build when a repository changes, send a message when a report is ready, start a step when the one before it answers "done".
+
+```json
+{
+  "id": "build-on-push",
+  "url": "https://ci.example.com/build",
+  "recurrence": { "every": 5, "unit": "minutes" },
+  "condition": {
+    "url": "https://api.github.com/repos/OWNER/REPO/commits/main",
+    "headers": { "Accept": "application/vnd.github.sha", "User-Agent": "edge-send", "Authorization": "Bearer {{GITHUB_TOKEN}}" },
+    "when": "change"
+  }
+}
+```
+
+This one asks GitHub every 5 minutes for the last commit of `main` and calls the build each time it is another.
+
+| Field | Required | Rule |
+|---|---|---|
+| `condition.url` | yes | The address to ask. Same rule as `url` |
+| `condition.method` | no | Default `GET` |
+| `condition.headers` | no | Same rules as `headers`. Credentials (`{{NAME}}`) work here and in the body |
+| `condition.body` | no | Text, up to 64 KB. Not with `GET` |
+| `condition.when` | yes | `change`, `status` or `body`: the rule, below |
+| `condition.status` | no | Only with `status`: the status to wait for, from 100 to 599. Default 200 |
+| `condition.expect` | with `body` | Only with `body`: the text to wait for, up to 64 KB |
+| `condition.match` | no | Only with `body`: `equals` (default) or `contains` |
+
+| `when` | The send goes out when |
+|---|---|
+| `change` | A 2xx answer is different from the last 2xx answer seen (status and body; headers are not compared). The first answer only sets what to compare with |
+| `status` | The answer has exactly the status `condition.status`. A redirect is not followed, so `301` can be waited for |
+| `body` | The body of a 2xx answer is `expect` (`equals`, ignoring spaces and line breaks at both ends) or has `expect` inside it (`contains`) |
+
+- The condition is asked **once per run**, before the first attempt. Retries are of the delivery and do not ask again.
+- A run whose condition is not met makes no request to the destination. It is kept in the history with `skipped: true` and does **not** count for `recurrence.max_runs`: `{"every": 1, "unit": "minutes", "max_runs": 1}` with a condition means "ask every minute, go out the first time it is met, then finish". Use `recurrence.end_time` to stop asking.
+- A send that does not repeat asks once: if the condition is not met, it ends as `concluido` without going out. To wait for something, use a recurrence.
+- A check that cannot be made (network error, timeout, a missing credential) is a condition not met. It is not retried and `on_failure_url` is not called: the next run asks again. With `change` and `body`, an answer that is not 2xx is not evaluated either, so an address that is down for a while does not look like a change.
+- With `change`, the new answer is taken as seen when the send goes out. If the delivery then uses up its attempts, that change is not delivered again.
+- The check has the send's `timeout`, carries `X-Edge-Send-Id` and `X-Edge-Send-Run`, and reads up to 1 MB of the answer.
+- Editing a send's condition forgets the answer seen: the next one sets what to compare with again.
 
 ### States
 
@@ -97,7 +142,7 @@ Instead of writing a token in every send, register it once under **Credenciais**
 - Names: capital letters, digits and `_`, starting with a letter, up to 64 characters. Text that does not have this form, such as `{{name}}`, is sent as it is.
 - Registering or editing a send that uses a credential that does not exist is refused (400).
 - If the credential is deleted later, the attempt fails **without making the request**, and the history says which credential is missing. The retry rules apply as usual.
-- The swap works in `headers` and `body`, not in the address (`url`).
+- The swap works in `headers` and `body`, of the send and of its [condition](#condition), not in the addresses (`url`).
 - The value goes into the body as it is: inside JSON, a value with quotes or backslashes would break the JSON. Common tokens do not have those characters.
 
 ## What the destination receives
@@ -129,5 +174,5 @@ Dates go in and come out as Unix seconds. Every error has the form `{"error": {"
 - **Search** (`q`): a piece of the `id`, of the address or of the comment, with 3 letters or more (`q=example` finds `app.example.com`). With 1 or 2 letters, it finds the ids that start with them.
 - **Filters**: `status` is one of the [states](#states); `recurring` is `true` or `false`.
 - **Pagination**: `limit` from 1 to 200 (default 50). When there is more, the answer has `next_cursor`: send it as `cursor` to get the next page. There is no total and no "go to page N", on purpose: counting or skipping millions of rows is what would make the list slow.
-- **Editing** (`PATCH`): send only what changes. Sending `time` or `recurrence` starts the schedule over; without them, the send keeps waiting for the run it was already waiting for. In `headers`, the object sent replaces the previous one; to keep a stored value without typing it again, send `"********"` for it.
-- Each attempt in the history has `send_id`, `run`, `attempt`, `scheduled_at`, `started_at`, `duration_ms`, `status_code`, `error` and `response_body` (the first 4 KB of the answer).
+- **Editing** (`PATCH`): send only what changes. Sending `time` or `recurrence` starts the schedule over; without them, the send keeps waiting for the run it was already waiting for. In `headers`, the object sent replaces the previous one; to keep a stored value without typing it again, send `"********"` for it. A `condition` sent replaces the previous one whole (`null` removes it), and its headers take `"********"` the same way.
+- Each attempt in the history has `send_id`, `run`, `attempt`, `scheduled_at`, `started_at`, `duration_ms`, `status_code`, `error` and `response_body` (the first 4 KB of the answer). For a send with a [condition](#condition) there is also `skipped` (true when the condition held the run back: `attempt` is 0 and no request was made), `condition_status_code` (what the check answered) and `condition` (what came of it, in Portuguese, for people).

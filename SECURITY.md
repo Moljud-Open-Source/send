@@ -11,7 +11,7 @@ Please do not open a public issue for a vulnerability. Report it privately throu
 - **The server decides.** Every API route checks the permission it needs; the panel only hides buttons. API tokens are accepted only over HTTPS.
 - **Changes from other sites are refused**: requests that change data with the browser's session must come from the app's own origin. Pages carry a strict Content-Security-Policy (no inline or third-party scripts), cannot be framed and are not indexed.
 - **Values go in and do not come out.** The value of a header or of a credential is never returned by the API, and the index used for the list never receives headers or bodies.
-- **Destinations are checked**: only `https://` on public addresses, and redirects are not followed.
+- **Destinations are checked**: only `https://` on public addresses, and redirects are not followed. The address a condition asks follows the same rule, and its answer is never stored: only a hash of it, to tell a change.
 - **Secrets** (`CHANCELA_API_KEY`) are read only by the code that needs them and never sent to the browser.
 
 ## What is your responsibility

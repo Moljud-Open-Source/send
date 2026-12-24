@@ -1,6 +1,7 @@
 import { fillIn } from "./credentials.ts";
 import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
+import { sha256 } from "./ids.ts";
 import { erase, FINAL, loadState, record, RETENTION_MS, save, sendDb, type State } from "./store.ts";
 import type { Unit } from "./validate.ts";
 
@@ -14,6 +15,11 @@ import type { Unit } from "./validate.ts";
 // a recurring send happens at `anchor + N × interval`, whatever happened
 // before: a slow or retried run never moves the ones after it.
 //
+// A send with a condition asks it first, once per run: another request, whose
+// answer says whether this run goes out. A run held back makes no request to
+// the destination, is kept in the history as skipped and does not count as a
+// run made. The check is not retried: the next run asks again.
+//
 // The handler can run more than once for the same ring (see deps/alarms.ts),
 // so a delivery may be repeated: every request carries the headers
 // X-Edge-Send-Id, X-Edge-Send-Run and X-Edge-Send-Attempt for the destination
@@ -21,6 +27,8 @@ import type { Unit } from "./validate.ts";
 
 const UNIT_MS: Record<Unit, number> = { minutes: 60_000, hours: 3_600_000, days: 86_400_000, weeks: 604_800_000 };
 const RESPONSE_LIMIT = 4096;
+/** How much of a condition's answer is read, to compare or to look into. */
+const CHECK_LIMIT = 1024 * 1024;
 const FAILURE_HOOK_TIMEOUT_MS = 10_000;
 /** A run of a recurring send that is late by less than this is still made; later than that, it is skipped. */
 export const LATE_START_MS = 60_000;
@@ -72,13 +80,13 @@ export async function arm(ctx: Ctx, state: State): Promise<void> {
 
 type Outcome = { status_code: number | null; error: string | null; response_body: string | null };
 
-/** The first 4 KB of the answer, as text. */
-async function head(response: Response): Promise<string> {
-  if (!response.body) return "";
+/** The first `limit` bytes of the answer. */
+async function firstBytes(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+  if (!response.body) return new Uint8Array(0);
   const reader = response.body.getReader();
   const parts: Uint8Array[] = [];
   let size = 0;
-  while (size < RESPONSE_LIMIT) {
+  while (size < limit) {
     const { done, value } = await reader.read();
     if (done) break;
     parts.push(value);
@@ -91,8 +99,11 @@ async function head(response: Response): Promise<string> {
     all.set(part, at);
     at += part.length;
   }
-  return new TextDecoder().decode(all.subarray(0, RESPONSE_LIMIT));
+  return all.slice(0, limit);
 }
+
+/** The first 4 KB of the answer, as text. */
+const head = async (response: Response): Promise<string> => new TextDecoder().decode(await firstBytes(response, RESPONSE_LIMIT));
 
 /** Runs `work`, giving up after `ms`. `work` receives the signal that tells it to stop. */
 async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -134,6 +145,51 @@ async function deliver(ctx: Ctx, state: State, attempt: number): Promise<Outcome
     const message = error instanceof Error ? error.message : String(error);
     return { status_code: null, error: message === "timeout" ? `Sem resposta em ${spec.timeout} s.` : message.slice(0, 500), response_body: null };
   }
+}
+
+/** What came of a condition. `seen` is the answer to compare the next one with (`change` only). */
+type Check = { met: boolean; status_code: number | null; note: string; seen?: string };
+
+/** Asks the condition of the send. Never throws: a check that could not be made is a condition not met. */
+async function check(ctx: Ctx, state: State): Promise<Check> {
+  const condition = state.spec.condition!;
+  const unmet = (note: string, status_code: number | null = null): Check => ({ met: false, status_code, note });
+  const filled = await fillIn(ctx, condition.headers, condition.body).catch((error: unknown) => ({ failed: error }));
+  if ("failed" in filled) return unmet("Não foi possível ler as credenciais da condição.");
+  if ("missing" in filled) return unmet(`Credencial não cadastrada: ${filled.missing.join(", ")}. A consulta da condição não foi feita.`);
+  const headers = new Headers(filled.headers);
+  headers.set("X-Edge-Send-Id", state.id);
+  headers.set("X-Edge-Send-Run", String(state.run));
+
+  let status: number;
+  let answer: Uint8Array<ArrayBuffer>;
+  try {
+    [status, answer] = await within(state.spec.timeout * 1000, async (signal) => {
+      const response = await ctx.http.fetch(condition.url, { method: condition.method, headers, body: filled.body ?? undefined, redirect: "manual", signal });
+      return [response.status, await firstBytes(response, CHECK_LIMIT)] as const;
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return unmet(`A consulta da condição falhou: ${message === "timeout" ? `sem resposta em ${state.spec.timeout} s` : message.slice(0, 300)}.`);
+  }
+
+  if (condition.when === "status") {
+    const met = status === condition.status;
+    return { met, status_code: status, note: met ? `A consulta respondeu ${status}.` : `A consulta respondeu ${status}, e não ${condition.status}.` };
+  }
+  // An error of the consulted address is not an answer to compare: it would look like a change, twice.
+  if (status < 200 || status > 299) return unmet(`A consulta respondeu ${status}: só uma resposta 2xx é avaliada.`, status);
+  if (condition.when === "body") {
+    const text = new TextDecoder().decode(answer);
+    const expect = condition.expect ?? "";
+    const met = condition.match === "contains" ? text.includes(expect) : text.trim() === expect.trim();
+    const what = condition.match === "contains" ? "contém o texto esperado" : "é o texto esperado";
+    return { met, status_code: status, note: met ? `A resposta ${what}.` : `A resposta não ${what}.` };
+  }
+  const seen = `${status}:${await sha256(answer)}`;
+  if (!state.seen) return { met: false, status_code: status, seen, note: "Primeira resposta guardada: o disparo sai quando ela mudar." };
+  const met = seen !== state.seen;
+  return { met, status_code: status, seen, note: met ? "A resposta mudou." : "A resposta não mudou." };
 }
 
 /** Tells `on_failure_url` that a run used up its attempts. Best effort: its own failure is only logged. */
@@ -186,14 +242,42 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
   state.status = "executando";
   await save(ctx, db, state);
 
+  const began = Date.now();
+  // The condition is asked once per run, before its first attempt: a retry is of the delivery.
+  let checked: Check | null = null;
+  if (state.spec.condition && state.attempt === 0 && state.passed !== state.run) {
+    checked = await check(ctx, state);
+    const current = await loadState(db);
+    if (!current || current.rev !== rev) return; // deleted or paused while the check was out: nothing goes, nothing is kept
+    if (checked.seen !== undefined) current.seen = checked.seen;
+    if (!checked.met) {
+      const duration = Date.now() - began;
+      await record(db, {
+        run: state.run, attempt: 0, scheduled_at: slot(state, state.run), started_at: now, duration_ms: duration, status_code: null, error: null, response_body: null,
+        skipped: true, condition_status_code: checked.status_code, condition: checked.note,
+      });
+      // Not a run made: it does not count for `max_runs`. A send that does not repeat had its one chance.
+      if (current.spec.recurrence) schedule(current, now + duration, current.run + 1, LATE_START_MS);
+      else finish(current, "concluido", now + duration);
+      await save(ctx, db, current);
+      return arm(ctx, current);
+    }
+    // Kept before delivering: if this ring is repeated, the run goes out without asking again.
+    current.passed = current.run;
+    current.status = "executando";
+    await save(ctx, db, current);
+  }
+
   const started = Date.now();
   const outcome = await deliver(ctx, state, attempt);
   const duration = Date.now() - started;
-  const end = now + duration;
+  const end = now + (Date.now() - began);
 
   const current = await loadState(db);
   if (!current) return; // deleted while the request was out
-  await record(db, { run: state.run, attempt, scheduled_at: slot(state, state.run), started_at: now, duration_ms: duration, ...outcome });
+  await record(db, { run: state.run, attempt, scheduled_at: slot(state, state.run), started_at: now, duration_ms: duration, ...outcome,
+    skipped: false, condition_status_code: checked?.status_code ?? null, condition: checked?.note ?? null,
+  });
   current.last_status_code = outcome.status_code;
   if (current.rev !== rev) {
     // Paused through the API while the request was out: the result is kept, the schedule is theirs.
@@ -217,6 +301,7 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
   if (!ok) await reportFailure(ctx, current, attempt, outcome.status_code, end);
 
   current.runs_done++;
+  current.passed = null;
   // A next run whose time passed while this one was out is still made, if it is late by less than a minute.
   if (recurrence) schedule(current, end, current.run + 1, LATE_START_MS);
   else finish(current, ok ? "concluido" : "falho", end);

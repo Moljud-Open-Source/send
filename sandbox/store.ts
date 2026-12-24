@@ -44,6 +44,10 @@ export type State = {
   created_at: number;
   finished_at: number | null;
   last_status_code: number | null;
+  /** `change` condition: the hash of the last answer seen, to compare the next one with. Absent or null: none seen yet. */
+  seen?: string | null;
+  /** The run whose condition was already met, so a retry or a repeated ring does not ask again. */
+  passed?: number | null;
   /** Grows with every change made through the API, so a delivery in flight notices it. */
   rev: number;
   /** The index does not yet show this state. */
@@ -59,6 +63,12 @@ export type Execution = {
   status_code: number | null;
   error: string | null;
   response_body: string | null;
+  /** The condition was not met: no request was made to the destination (`attempt` is 0). */
+  skipped: boolean;
+  /** What the condition's request answered, when one was made in this attempt. */
+  condition_status_code: number | null;
+  /** What came of the condition, in words. Null when none was checked in this attempt. */
+  condition: string | null;
 };
 
 const INDEX_MIGRATIONS = [
@@ -112,6 +122,10 @@ const SEND_MIGRATIONS = [
     response_body TEXT
   )`,
   "CREATE INDEX executions_started ON executions (started_at)",
+  // The condition of a send: what its check answered, and the runs it held back.
+  "ALTER TABLE executions ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE executions ADD COLUMN condition_status_code INTEGER",
+  "ALTER TABLE executions ADD COLUMN condition TEXT",
 ];
 
 export function openIndex(databases: Databases): Database {
@@ -169,9 +183,10 @@ export async function save(ctx: Ctx, db: Database, state: State): Promise<void> 
 export async function record(db: Database, execution: Execution): Promise<void> {
   await db.batch([
     [
-      "INSERT INTO executions (run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO executions (run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body, skipped, condition_status_code, condition)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       execution.run, execution.attempt, execution.scheduled_at, execution.started_at, execution.duration_ms,
-      execution.status_code, execution.error, execution.response_body,
+      execution.status_code, execution.error, execution.response_body, execution.skipped, execution.condition_status_code, execution.condition,
     ],
     ["DELETE FROM executions WHERE started_at < ?", execution.started_at - RETENTION_MS],
   ]);
@@ -183,13 +198,16 @@ export async function erase(ctx: Ctx, db: Database, id: string): Promise<void> {
   await db.destroy();
 }
 
+const masked = (headers: Record<string, string>) => Object.fromEntries(Object.keys(headers).map((name) => [name, MASK]));
+
 /** A send as the API shows it. Header values are never shown. */
 export function view(state: State) {
+  const condition = state.spec.condition ?? null;
   return {
     id: state.id,
     url: state.spec.url,
     method: state.spec.method,
-    headers: Object.fromEntries(Object.keys(state.spec.headers).map((name) => [name, MASK])),
+    headers: masked(state.spec.headers),
     body: state.spec.body,
     time: seconds(state.anchor),
     recurrence: state.spec.recurrence,
@@ -197,6 +215,7 @@ export function view(state: State) {
     retry: state.spec.retry,
     on_failure_url: state.spec.on_failure_url,
     comment: state.spec.comment ?? "",
+    condition: condition && { ...condition, headers: masked(condition.headers) },
     status: state.status,
     next_run: seconds(state.next_run),
     run: state.run,

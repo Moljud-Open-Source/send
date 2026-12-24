@@ -8,6 +8,23 @@ import { arm, LATE_START_MS, schedule } from "./runner.ts";
 import { erase, FINAL, insertIndex, loadState, RETENTION_MS, save, sendDb, STATUSES, view, type State, type Status } from "./store.ts";
 import { checkSpec, ID, MASK, type Spec } from "./validate.ts";
 
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Header values are never shown, so in an edit the mask sent back means "the value
+ * you have". Returns the headers with the stored values in place of the mask, or
+ * the name of a header that has the mask and no stored value.
+ */
+function unmask(headers: Record<string, unknown>, storedHeaders: Record<string, string>): { headers: Record<string, unknown> } | { unknown: string } {
+  const stored = new Map(Object.entries(storedHeaders).map(([name, value]) => [name.toLowerCase(), value]));
+  const kept: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === MASK && !stored.has(name.toLowerCase())) return { unknown: name };
+    kept[name] = value === MASK ? stored.get(name.toLowerCase()) : value;
+  }
+  return { headers: kept };
+}
+
 // The API. Every route asks Chancela who is calling (auth.ts): reading needs
 // any access, everything else needs the permission to edit. Times are Unix
 // seconds, in and out. Errors are `{ "error": { "code", "message", "fields"? } }`.
@@ -46,11 +63,15 @@ type IndexRow = {
 export function sendRoutes(server: Server, ctx: Ctx): void {
   /** The answer for a send that refers to credentials nobody registered, or null when all exist. */
   async function unknownCredentials(spec: Spec): Promise<Response | null> {
-    const absent = await missing(ctx, placeholders([...Object.values(spec.headers), spec.body]));
-    if (absent.length === 0) return null;
-    const names = absent.map((name) => `{{${name}}}`).join(", ");
-    const inHeaders = placeholders(Object.values(spec.headers)).some((name) => absent.includes(name));
-    return fail(400, "invalid_request", `Credencial não cadastrada: ${names}.`, { [inHeaders ? "headers" : "body"]: `Não existe a credencial ${names}. Cadastre-a em Credenciais antes.` });
+    for (const [prefix, part] of [["", spec], ["condition.", spec.condition]] as const) {
+      if (!part) continue;
+      const absent = await missing(ctx, placeholders([...Object.values(part.headers), part.body]));
+      if (absent.length === 0) continue;
+      const names = absent.map((name) => `{{${name}}}`).join(", ");
+      const inHeaders = placeholders(Object.values(part.headers)).some((name) => absent.includes(name));
+      return fail(400, "invalid_request", `Credencial não cadastrada: ${names}.`, { [`${prefix}${inHeaders ? "headers" : "body"}`]: `Não existe a credencial ${names}. Cadastre-a em Credenciais antes.` });
+    }
+    return null;
   }
 
   /** The send of a route, with its database, or the answer to give instead. */
@@ -168,21 +189,22 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     if (!body) return fail(400, "invalid_request", "O corpo deve ser um objeto JSON.");
     if (body.id !== undefined && body.id !== id) return fail(400, "invalid_request", "O id não pode ser alterado.", { id: "O id não pode ser alterado." });
 
-    // Header values are never shown, so the mask sent back means "the value you have".
+    const noValue = (field: string, name: string) => fail(400, "invalid_request", "Há campos inválidos.", { [field]: `O header "${name.slice(0, 40)}" não tem valor guardado: informe o valor.` });
     let headers = body.headers;
-    if (typeof headers === "object" && headers !== null && !Array.isArray(headers)) {
-      const stored = new Map(Object.entries(state.spec.headers).map(([name, value]) => [name.toLowerCase(), value]));
-      const kept: Record<string, unknown> = {};
-      for (const [name, value] of Object.entries(headers)) {
-        if (value === MASK && !stored.has(name.toLowerCase())) {
-          return fail(400, "invalid_request", "Há campos inválidos.", { headers: `O header "${name.slice(0, 40)}" não tem valor guardado: informe o valor.` });
-        }
-        kept[name] = value === MASK ? stored.get(name.toLowerCase()) : value;
-      }
-      headers = kept;
+    if (isObject(headers)) {
+      const kept = unmask(headers, state.spec.headers);
+      if ("unknown" in kept) return noValue("headers", kept.unknown);
+      headers = kept.headers;
+    }
+    // The condition is replaced whole, like the headers; only its header values can be kept by the mask.
+    let condition = body.condition;
+    if (isObject(condition) && isObject(condition.headers)) {
+      const kept = unmask(condition.headers, state.spec.condition?.headers ?? {});
+      if ("unknown" in kept) return noValue("condition.headers", kept.unknown);
+      condition = { ...condition, headers: kept.headers };
     }
     const current: Record<string, unknown> = { ...state.spec, time: seconds(state.anchor) };
-    const checked = checkSpec({ ...current, ...body, ...(headers === undefined ? {} : { headers }), id: undefined });
+    const checked = checkSpec({ ...current, ...body, ...(headers === undefined ? {} : { headers }), ...(condition === undefined ? {} : { condition }), id: undefined });
     if ("fields" in checked) return fail(400, "invalid_request", "Há campos inválidos.", checked.fields);
 
     const spec: Spec = checked.spec;
@@ -191,6 +213,9 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     const now = Date.now();
     // A new time or recurrence starts the schedule over; anything else keeps the run it was waiting for.
     const rescheduled = "time" in body || "recurrence" in body;
+    // Another condition has another answer: what was seen of the old one is not compared with it.
+    if (JSON.stringify(spec.condition ?? null) !== JSON.stringify(state.spec.condition ?? null)) state.seen = null;
+    state.passed = null;
     state.spec = spec;
     state.rev++;
     if (rescheduled) {
@@ -258,16 +283,16 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     const found = await find(id);
     if (found instanceof Response) return found;
 
-    type Row = { seq: number; run: number; attempt: number; scheduled_at: number; started_at: number; duration_ms: number; status_code: number | null; error: string | null; response_body: string | null };
+    type Row = { seq: number; run: number; attempt: number; scheduled_at: number; started_at: number; duration_ms: number; status_code: number | null; error: string | null; response_body: string | null; skipped: number; condition_status_code: number | null; condition: string | null };
     const rows = await found.db.query<Row>(
-      `SELECT seq, run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body
+      `SELECT seq, run, attempt, scheduled_at, started_at, duration_ms, status_code, error, response_body, skipped, condition_status_code, condition
        FROM executions WHERE started_at >= ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
       Date.now() - RETENTION_MS, before ? (before[0] as number) : Number.MAX_SAFE_INTEGER, limit + 1,
     );
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     return json({
-      executions: page.map(({ seq: _seq, ...row }) => ({ send_id: id, ...row, scheduled_at: seconds(row.scheduled_at), started_at: seconds(row.started_at) })),
+      executions: page.map(({ seq: _seq, ...row }) => ({ send_id: id, ...row, skipped: Boolean(row.skipped), scheduled_at: seconds(row.scheduled_at), started_at: seconds(row.started_at) })),
       next_cursor: rows.length > limit && last ? encode([last.seq]) : null,
     });
   }));

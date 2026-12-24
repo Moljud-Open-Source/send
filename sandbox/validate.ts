@@ -21,7 +21,30 @@ export type Spec = {
   on_failure_url: string | null;
   /** What this send is, in the words of who registered it. Empty when nobody wrote one. */
   comment: string;
+  /** Asked before each run: the send only goes out when it is met. Null: always goes out. Absent in sends stored before it existed. */
+  condition?: Condition | null;
 };
+
+/**
+ * A request made before each run, and what its answer must be for the send to go out:
+ * - `change`: a 2xx answer different from the last 2xx one seen (the first one only sets what to compare with);
+ * - `status`: the answer has the status `status`;
+ * - `body`: the body of a 2xx answer is `expect` (`match` "equals") or has it inside (`match` "contains").
+ */
+export type Condition = {
+  url: string;
+  method: Method;
+  headers: Record<string, string>;
+  body: string | null;
+  when: When;
+  /** Only with `when` "status". */
+  status: number | null;
+  /** Only with `when` "body". */
+  expect: string | null;
+  match: "equals" | "contains" | null;
+};
+export const WHENS = ["change", "status", "body"] as const;
+export type When = (typeof WHENS)[number];
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 export type Method = (typeof METHODS)[number];
@@ -39,7 +62,8 @@ const MAX_TIME = 4_102_444_800; // the year 2100: anything later is a mistake (m
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
 /** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
 const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
-const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment"];
+const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
+const CONDITION_FIELDS = ["url", "method", "headers", "body", "when", "status", "expect", "match"];
 
 /** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
 export const MASK = "********";
@@ -73,28 +97,28 @@ export function publicHttps(text: unknown): string | null {
 
 const BAD_URL = "Use um endereço https:// público (sem usuário e senha, e nada de localhost ou IP de rede interna).";
 
-function checkHeaders(value: unknown, fields: Fields): Record<string, string> {
+function checkHeaders(value: unknown, fields: Fields, key = "headers"): Record<string, string> {
   if (value === undefined || value === null) return {};
   if (!isObject(value)) {
-    fields.headers = "Deve ser um objeto de texto para texto, como {\"Authorization\": \"Bearer …\"}.";
+    fields[key] = "Deve ser um objeto de texto para texto, como {\"Authorization\": \"Bearer …\"}.";
     return {};
   }
   const headers: Record<string, string> = {};
   const seen = new Set<string>();
   let size = 0;
   for (const [name, text] of Object.entries(value)) {
-    if (!HEADER_NAME.test(name)) fields.headers = `"${name.slice(0, 40)}" não é um nome de header válido.`;
-    else if (RESERVED.test(name)) fields.headers = `O header "${name}" é definido pelo Edge Send e não pode ser cadastrado.`;
-    else if (seen.has(name.toLowerCase())) fields.headers = `O header "${name}" aparece mais de uma vez.`;
-    else if (typeof text !== "string" || /[\r\n\0]/.test(text)) fields.headers = `O valor do header "${name}" deve ser um texto de uma linha.`;
+    if (!HEADER_NAME.test(name)) fields[key] = `"${name.slice(0, 40)}" não é um nome de header válido.`;
+    else if (RESERVED.test(name)) fields[key] = `O header "${name}" é definido pelo Edge Send e não pode ser cadastrado.`;
+    else if (seen.has(name.toLowerCase())) fields[key] = `O header "${name}" aparece mais de uma vez.`;
+    else if (typeof text !== "string" || /[\r\n\0]/.test(text)) fields[key] = `O valor do header "${name}" deve ser um texto de uma linha.`;
     else {
       headers[name] = text;
       size += bytes(name) + bytes(text);
     }
     seen.add(name.toLowerCase());
   }
-  if (Object.keys(value).length > MAX_HEADERS) fields.headers = `No máximo ${MAX_HEADERS} headers.`;
-  else if (size > MAX_HEADERS_BYTES) fields.headers = "Os headers somam mais de 16 KB.";
+  if (Object.keys(value).length > MAX_HEADERS) fields[key] = `No máximo ${MAX_HEADERS} headers.`;
+  else if (size > MAX_HEADERS_BYTES) fields[key] = "Os headers somam mais de 16 KB.";
   return headers;
 }
 
@@ -134,6 +158,55 @@ function checkRetry(value: unknown, fields: Fields): Retry {
   if (!whole(delay, 1, MAX_DELAY)) fields["retry.delay"] = "Informe os segundos, de 1 a 86400 (um dia).";
   if (backoff !== "fixed" && backoff !== "exponential") fields["retry.backoff"] = "Use fixed ou exponential.";
   return { max_trys: trys as number, delay: delay as number, backoff: backoff as Retry["backoff"] };
+}
+
+function checkCondition(value: unknown, fields: Fields): Condition | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) {
+    fields.condition = "Deve ser um objeto como {\"url\": \"https://…\", \"when\": \"change\"}.";
+    return null;
+  }
+  for (const key of Object.keys(value)) if (!CONDITION_FIELDS.includes(key)) fields[`condition.${key}`] = "Campo desconhecido.";
+
+  const url = publicHttps(value.url);
+  if (value.url === undefined || value.url === null || value.url === "") fields["condition.url"] = "Informe o endereço a consultar.";
+  else if (!url) fields["condition.url"] = BAD_URL;
+
+  const method = typeof value.method === "string" ? value.method.toUpperCase() : (value.method ?? "GET");
+  if (!(METHODS as readonly unknown[]).includes(method)) fields["condition.method"] = `Use ${METHODS.join(", ")}.`;
+
+  const headers = checkHeaders(value.headers, fields, "condition.headers");
+
+  const body = value.body ?? null;
+  if (body !== null && typeof body !== "string") fields["condition.body"] = "Deve ser um texto.";
+  else if (body !== null && bytes(body) > MAX_BODY) fields["condition.body"] = "O corpo passa de 64 KB.";
+  else if (body !== null && body !== "" && method === "GET") fields["condition.body"] = "Uma requisição GET não leva corpo.";
+
+  const when = value.when;
+  if (!(WHENS as readonly unknown[]).includes(when)) fields["condition.when"] = `Use ${WHENS.join(", ")}.`;
+
+  // Each rule has its own fields; one that belongs to another rule is a mistake, not something to ignore.
+  const given = (key: string) => value[key] !== undefined && value[key] !== null;
+  let status: number | null = null;
+  if (when === "status") {
+    status = (value.status ?? 200) as number;
+    if (!whole(status, 100, 599)) fields["condition.status"] = "Informe um status HTTP, de 100 a 599.";
+  } else if (given("status")) fields["condition.status"] = "Só se usa com when = status.";
+
+  let expect: string | null = null;
+  let match: Condition["match"] = null;
+  if (when === "body") {
+    expect = value.expect as string;
+    match = (value.match ?? "equals") as Condition["match"];
+    if (typeof expect !== "string" || expect.trim() === "") fields["condition.expect"] = "Informe o texto esperado na resposta.";
+    else if (bytes(expect) > MAX_BODY) fields["condition.expect"] = "O texto esperado passa de 64 KB.";
+    if (match !== "equals" && match !== "contains") fields["condition.match"] = "Use equals ou contains.";
+  } else {
+    if (given("expect")) fields["condition.expect"] = "Só se usa com when = body.";
+    if (given("match")) fields["condition.match"] = "Só se usa com when = body.";
+  }
+
+  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), when: when as When, status, expect, match };
 }
 
 /**
@@ -177,6 +250,8 @@ export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fi
   if (typeof comment !== "string") fields.comment = "Deve ser um texto.";
   else if (comment.length > MAX_COMMENT) fields.comment = `O comentário passa de ${MAX_COMMENT} caracteres.`;
 
+  const condition = checkCondition(input.condition, fields);
+
   if (Object.keys(fields).length > 0) return { fields };
   return {
     spec: {
@@ -190,6 +265,7 @@ export function checkSpec(input: Record<string, unknown>): { spec: Spec } | { fi
       retry,
       on_failure_url: failureUrl,
       comment: comment as string,
+      condition,
     },
   };
 }

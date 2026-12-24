@@ -13,7 +13,8 @@ import { openIndex } from "./store.ts";
  *
  * A send is a request (address, headers, body) registered to be made at a
  * time, tried again when it fails, and repeated if it recurs: every 2 hours,
- * every day, every week. How to set it up is in README.md; the API
+ * every day, every week. It may have a condition: another request, asked
+ * first, whose answer says whether the send goes out. How to set it up is in README.md; the API
  * is in docs/api.md.
  *
  * It keeps no users of its own. People and services are known to Chancela,
@@ -22,7 +23,7 @@ import { openIndex } from "./store.ts";
  *
  *   validate.ts   the contract: what a send may be
  *   store.ts      where a send lives: its own database, and the index for the list
- *   runner.ts     what happens when a send's alarm rings: deliver, retry, repeat
+ *   runner.ts     what happens when a send's alarm rings: check its condition, deliver, retry, repeat
  *   routes.ts     the API (`/sends…`)
  *   credentials.ts  named secrets a send uses as `{{NAME}}`, and their API
  *   chancela.ts   the only file that talks to Chancela

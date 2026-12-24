@@ -8,6 +8,7 @@ import { $, h, api, fill, icon, problem, toast } from "./ui.js";
 const STATES = { agendado: ["Agendado", ""], executando: ["Executando", "warn"], concluido: ["Concluído", "ok"], falho: ["Falhou", "bad"], pausado: ["Pausado", "warn"] };
 const UNITS = { minutes: ["minuto", "minutos"], hours: ["hora", "horas"], days: ["dia", "dias"], weeks: ["semana", "semanas"] };
 const MASK = "********"; // what the API shows instead of a header's value; sent back, it keeps the value
+const WHENS = { change: "A resposta mudar", status: "Responder com um status", body: "Responder com um texto" };
 const PAGE = 50;
 
 let me = null;
@@ -34,6 +35,13 @@ function every(recurrence) {
   if (!recurrence) return "Único";
   const [one, many] = UNITS[recurrence.unit] ?? [recurrence.unit, recurrence.unit];
   return recurrence.every === 1 ? `A cada ${one}` : `A cada ${recurrence.every} ${many}`;
+}
+
+/** The rule of a condition, in words. */
+function rule(condition) {
+  if (condition.when === "status") return `Dispara se a consulta responder ${condition.status}`;
+  if (condition.when === "body") return ["Dispara se a resposta ", condition.match === "contains" ? "contiver " : "for ", code(condition.expect)];
+  return "Dispara se a resposta mudar desde a última consulta";
 }
 
 function statusCode(value) {
@@ -190,6 +198,7 @@ function drawForm(send) {
   const input = (attrs) => h("input", attrs);
   const number = (value, min, max) => input({ type: "number", min, max, step: 1, value: value ?? "", inputMode: "numeric" });
   const opt = (value, text, current) => h("option", { value, selected: value === current }, text);
+  const whole = (control) => (control.value.trim() === "" ? null : Number(control.value));
 
   const id = input({ type: "text", value: send?.id ?? "", disabled: editing, placeholder: "mensagem-caso-3", maxLength: 128, autocomplete: "off", spellcheck: false });
   const url = input({ type: "url", value: send?.url ?? "", placeholder: "https://app-de-envio.com.br/send/", spellcheck: false });
@@ -211,15 +220,76 @@ function drawForm(send) {
 
   const comment = h("textarea", { rows: 2, maxlength: 500, placeholder: "O que é este disparo e para que serve" }, send?.comment ?? "");
 
-  const headerRows = h("div", null);
-  const addHeader = (name = "", value = "") => {
-    const row = h("div", { class: "hdr-row" },
-      input({ type: "text", value: name, placeholder: "Authorization", ariaLabel: "Nome do header", spellcheck: false, autocomplete: "off" }),
-      input({ type: "text", value, placeholder: "Bearer …", ariaLabel: "Valor do header", spellcheck: false, autocomplete: "off" }),
-      h("button", { class: "icon-btn", type: "button", ariaLabel: "Remover header", title: "Remover", onclick: () => row.remove() }, icon("x")));
-    headerRows.append(row);
+  /** An editable list of headers. Stored ones come with the mask in place of their values. */
+  const headerList = (stored) => {
+    const rows = h("div", null);
+    const add = (name = "", value = "") => {
+      const row = h("div", { class: "hdr-row" },
+        input({ type: "text", value: name, placeholder: "Authorization", ariaLabel: "Nome do header", spellcheck: false, autocomplete: "off" }),
+        input({ type: "text", value, placeholder: "Bearer …", ariaLabel: "Valor do header", spellcheck: false, autocomplete: "off" }),
+        h("button", { class: "icon-btn", type: "button", ariaLabel: "Remover header", title: "Remover", onclick: () => row.remove() }, icon("x")));
+      rows.append(row);
+    };
+    for (const name of Object.keys(stored ?? {})) add(name, MASK);
+    const read = () => {
+      const headers = {};
+      for (const row of rows.children) {
+        const [name, value] = [...row.querySelectorAll("input")].map((field) => field.value);
+        if (name.trim() !== "") headers[name.trim()] = value;
+      }
+      return headers;
+    };
+    return { rows, read, button: h("button", { class: "btn sm", type: "button", onclick: () => add() }, icon("plus"), "Adicionar header") };
   };
-  for (const name of Object.keys(send?.headers ?? {})) addHeader(name, MASK);
+  const mainHeaders = headerList(send?.headers);
+
+  // The condition: another request, asked before each run, whose answer says whether the send goes out.
+  const before = send?.condition ?? null;
+  const conditional = input({ type: "checkbox", checked: Boolean(before) });
+  const cUrl = input({ type: "url", value: before?.url ?? "", placeholder: "https://api.exemplo.com/versao", spellcheck: false });
+  const cMethod = h("select", null, ["GET", "POST", "PUT", "PATCH", "DELETE"].map((name) => opt(name, name, before?.method ?? "GET")));
+  const cHeaders = headerList(before?.headers);
+  const cBody = h("textarea", { class: "codearea", rows: 3, spellcheck: false }, before?.body ?? "");
+  const cWhen = h("select", null, Object.entries(WHENS).map(([value, text]) => opt(value, text, before?.when ?? "change")));
+  const cStatus = number(before?.status ?? 200, 100, 599);
+  const cExpect = h("textarea", { class: "codearea", rows: 3, spellcheck: false, placeholder: "pronto" }, before?.expect ?? "");
+  const cMatch = h("select", null, opt("equals", "A resposta inteira é este texto", before?.match ?? "equals"), opt("contains", "A resposta contém este texto", before?.match));
+  const statusBox = fld("Status esperado", cStatus, { key: "condition.status", help: "Dispara quando a consulta responde exatamente com este status. Um redirecionamento não é seguido." });
+  const expectBox = h("div", { class: "stack" },
+    fld("Comparação", cMatch, { key: "condition.match" }),
+    fld("Texto esperado", cExpect, { key: "condition.expect", help: "Comparado com o corpo de uma resposta 2xx. Espaços e quebras de linha nas pontas não contam." }));
+  const changeBox = h("p", { class: "help" }, "A primeira consulta só guarda a resposta. Depois, o disparo sai cada vez que uma resposta 2xx vier diferente da anterior. Use com um disparo recorrente: cada repetição é uma consulta.");
+  const conditionBox = h("div", { class: "stack" },
+    h("div", { class: "row2" },
+      fld("Método da consulta", cMethod, { key: "condition.method" }),
+      fld("Disparar quando", cWhen, { key: "condition.when" })),
+    fld("Endereço a consultar", cUrl, { key: "condition.url", help: "Apenas https:// em endereço público. O tempo limite é o mesmo do disparo." }),
+    statusBox, expectBox, changeBox,
+    h("div", { class: "fld" },
+      h("span", { class: "lbl" }, "Headers da consulta"),
+      cHeaders.rows,
+      cHeaders.button,
+      h("p", { class: "help" }, "Aceitam credenciais, como ", code("Bearer {{NOME}}"), "."),
+      h("p", { class: "err", data: { err: "condition.headers" } })),
+    fld("Corpo da consulta (opcional)", cBody, { key: "condition.body", help: "Não se usa com GET." }));
+  const syncCondition = () => {
+    conditionBox.hidden = !conditional.checked;
+    statusBox.hidden = cWhen.value !== "status";
+    expectBox.hidden = cWhen.value !== "body";
+    changeBox.hidden = cWhen.value !== "change";
+  };
+  conditional.addEventListener("change", syncCondition);
+  cWhen.addEventListener("change", syncCondition);
+  syncCondition();
+  const readCondition = () => {
+    if (!conditional.checked) return null;
+    const when = cWhen.value;
+    return {
+      url: cUrl.value.trim(), method: cMethod.value, headers: cHeaders.read(), body: cBody.value === "" ? null : cBody.value, when,
+      ...(when === "status" ? { status: whole(cStatus) ?? 200 } : {}),
+      ...(when === "body" ? { expect: cExpect.value, match: cMatch.value } : {}),
+    };
+  };
 
   const recurrenceBox = h("div", { class: "stack" },
     h("div", { class: "row2" },
@@ -232,23 +302,18 @@ function drawForm(send) {
   repeat.addEventListener("change", syncRepeat);
   syncRepeat();
 
-  const whole = (control) => (control.value.trim() === "" ? null : Number(control.value));
   const collect = () => {
-    const headers = {};
-    for (const row of headerRows.children) {
-      const [name, value] = [...row.querySelectorAll("input")].map((field) => field.value);
-      if (name.trim() !== "") headers[name.trim()] = value;
-    }
     const data = {
       url: url.value.trim(),
       method: method.value,
-      headers,
+      headers: mainHeaders.read(),
       body: body.value === "" ? null : body.value,
       recurrence: repeat.checked ? { every: whole(everyN), unit: unit.value, end_time: fromLocalInput(endTime.value), max_runs: whole(maxRuns) } : null,
       timeout: whole(timeout) ?? 30,
       retry: { max_trys: whole(trys) ?? 1, delay: whole(delay) ?? 30, backoff: backoff.value },
       on_failure_url: failure.value.trim() || null,
       comment: comment.value.trim(),
+      condition: readCondition(),
     };
     if (!editing) return { id: id.value.trim(), ...data, time: fromLocalInput(time.value) };
     // Unchanged time and recurrence are left out, so the send keeps the run it is waiting for.
@@ -279,8 +344,8 @@ function drawForm(send) {
       fld("Endereço de destino", url, { key: "url", help: "Apenas https:// em endereço público." }),
       h("div", { class: "fld" },
         h("span", { class: "lbl" }, "Headers"),
-        headerRows,
-        h("button", { class: "btn sm", type: "button", onclick: () => addHeader() }, icon("plus"), "Adicionar header"),
+        mainHeaders.rows,
+        mainHeaders.button,
         h("p", { class: "help" }, editing ? `Os valores guardados não são mostrados. Deixe ${MASK} para manter o valor, ou digite um novo.` : "Os valores ficam guardados e nunca mais são mostrados."),
         h("p", { class: "help" }, "Para um token, prefira uma credencial: escreva ", code("Bearer {{NOME}}"), " e cadastre o valor em ", h("a", { href: "#/credenciais" }, "Credenciais"), ". Trocar o token lá vale para todos os disparos que o usam."),
         h("p", { class: "err", data: { err: "headers" } })),
@@ -291,6 +356,13 @@ function drawForm(send) {
       h("label", { class: "check" }, repeat, "Repetir (disparo recorrente)"),
       recurrenceBox,
       h("p", { class: "err", data: { err: "recurrence" } })),
+    h("section", { class: "panel" },
+      h("h3", null, "Condição (opcional)"),
+      h("p", { class: "help" }, "Antes de cada execução, o sistema consulta outro endereço e só dispara se a resposta atender à regra. Serve para encadear: disparar quando um repositório mudar, quando um serviço ficar pronto, quando outro sistema responder algo."),
+      h("label", { class: "check" }, conditional, "Só disparar se uma condição for atendida"),
+      conditionBox,
+      h("p", { class: "help" }, "Uma execução em que a condição não é atendida não faz a requisição, aparece no histórico como “Não disparou” e não conta no máximo de execuções. Um disparo único consulta uma vez só."),
+      h("p", { class: "err", data: { err: "condition" } })),
     h("section", { class: "panel" },
       h("h3", null, "Se falhar"),
       h("p", { class: "help" }, "Sucesso é qualquer resposta 2xx. Outro status, erro de rede ou tempo esgotado conta como falha."),
@@ -353,6 +425,7 @@ async function drawSend(id, editing) {
     : "Disparo único";
   const item = (name, ...value) => [h("dt", null, name), h("dd", null, value)];
   const headers = Object.keys(send.headers);
+  const condition = send.condition;
 
   fill(root, back,
     h("div", { class: "head" }, h("div", null, h("h2", { class: "mono" }, send.id), h("p", { class: "lead" }, statePill(send.status), ` Cadastrado por ${send.created_by} em ${when(send.created_at)}.`), send.comment && h("p", { class: "lead" }, send.comment)), actions),
@@ -365,7 +438,14 @@ async function drawSend(id, editing) {
           item("Tempo limite", `${send.timeout} s`),
           item("Se falhar", retry),
           item("Aviso de falha", send.on_failure_url ?? "Nenhum")),
-        send.body !== null && [h("p", { class: "sub" }, "Corpo"), h("pre", { class: "code" }, send.body)]),
+        send.body !== null && [h("p", { class: "sub" }, "Corpo"), h("pre", { class: "code" }, send.body)],
+        condition && [
+          h("h3", null, "Condição"),
+          h("dl", { class: "kv" },
+            item("Consulta", pill(condition.method, "code"), " ", condition.url),
+            item("Regra", rule(condition)),
+            Object.keys(condition.headers).length > 0 && item("Headers", Object.keys(condition.headers).map((name) => h("div", { class: "mono" }, `${name}: ${MASK}`)))),
+          condition.body !== null && [h("p", { class: "sub" }, "Corpo da consulta"), h("pre", { class: "code" }, condition.body)]]),
       h("section", { class: "panel" },
         h("h3", null, "Agenda"),
         h("dl", { class: "kv" },
@@ -377,7 +457,7 @@ async function drawSend(id, editing) {
           item("Último status", statusCode(send.last_status_code)),
           send.finished_at && item("Finalizado em", when(send.finished_at), h("span", { class: "sub2" }, "Será excluído 30 dias depois."))))),
     h("div", { class: "group-title" }, h("h3", null, "Histórico de execuções"), h("span", { class: "grow" }), h("button", { class: "btn sm", type: "button", onclick: () => drawSend(id, false) }, "Atualizar")),
-    h("p", { class: "lead" }, "Cada tentativa dos últimos 30 dias. Clique em uma linha para ver a resposta do destino."),
+    h("p", { class: "lead" }, "Cada tentativa dos últimos 30 dias, e cada execução que a condição segurou. Clique em uma linha para ver a resposta do destino."),
     h("div", { id: "history" }));
   drawHistory(id, [null]);
 }
@@ -395,15 +475,17 @@ async function drawHistory(id, trail) {
   const rows = executions.flatMap((row) => {
     const ok = row.status_code !== null && row.status_code >= 200 && row.status_code <= 299;
     const detail = h("tr", { class: "more", hidden: true }, h("td", { colSpan: 6 },
+      row.condition && h("p", { class: "note" }, h("b", null, "Condição: "), row.condition, row.condition_status_code !== null && ` (status ${row.condition_status_code})`),
+      row.skipped && h("p", { class: "note" }, "A requisição ao destino não foi feita."),
       row.error && h("p", { class: "note" }, h("b", null, "Erro: "), row.error),
-      row.response_body ? h("pre", { class: "code" }, row.response_body) : !row.error && h("p", { class: "note" }, "A resposta veio sem corpo."),
+      row.response_body ? h("pre", { class: "code" }, row.response_body) : !row.error && !row.skipped && h("p", { class: "note" }, "A resposta veio sem corpo."),
       h("p", { class: "help" }, `Previsto para ${when(row.scheduled_at)}.`)));
     const line = h("tr", { class: "click", tabIndex: 0, onclick: () => (detail.hidden = !detail.hidden), onkeydown: (event) => event.key === "Enter" && (detail.hidden = !detail.hidden) },
       h("td", null, when(row.started_at)),
       h("td", { class: "mono" }, String(row.run)),
-      h("td", { class: "mono" }, String(row.attempt)),
-      h("td", null, ok ? pill("Sucesso", "ok") : pill("Falha", "bad")),
-      h("td", null, row.status_code === null ? (row.error ?? "–") : statusCode(row.status_code)),
+      h("td", { class: "mono" }, row.skipped ? "–" : String(row.attempt)),
+      h("td", null, row.skipped ? pill("Não disparou", "warn") : ok ? pill("Sucesso", "ok") : pill("Falha", "bad")),
+      h("td", null, row.skipped ? (row.condition ?? "–") : row.status_code === null ? (row.error ?? "–") : statusCode(row.status_code)),
       h("td", { class: "mono" }, `${row.duration_ms} ms`));
     return [line, detail];
   });

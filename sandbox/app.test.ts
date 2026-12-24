@@ -27,15 +27,16 @@ const USERS: Record<string, { email: string; admin: boolean; root: boolean; prop
 };
 const DEST = "https://app-de-envio.com.br/send/";
 const HOOK = "https://app-de-envio.com.br/falhas/";
+const CHECK = "https://repositorio.exemplo.com/versao";
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
 type Json = Record<string, any>;
 type Hit = { url: string; method: string; headers: Record<string, string>; body: string };
-type World = { hits: Hit[]; hooks: Json[]; answers: number[]; chancelaCalls: number; chancelaDown: boolean; schemas: Json[]; schemaDown: boolean };
+type World = { hits: Hit[]; hooks: Json[]; answers: number[]; checks: Hit[]; checkAnswers: [number, string][]; chancelaCalls: number; chancelaDown: boolean; schemas: Json[]; schemaDown: boolean };
 
-const newWorld = (): World => ({ hits: [], hooks: [], answers: [], chancelaCalls: 0, chancelaDown: false, schemas: [], schemaDown: false });
+const newWorld = (): World => ({ hits: [], hooks: [], answers: [], checks: [], checkAnswers: [], chancelaCalls: 0, chancelaDown: false, schemas: [], schemaDown: false });
 
 /** Answers every outbound call of the app. The destination answers 200 unless `answers` says otherwise, one entry per request. */
 function outside(world: World) {
@@ -64,6 +65,12 @@ function outside(world: World) {
     if (request.url === HOOK) {
       world.hooks.push(JSON.parse(body) as Json);
       return new Response(null, { status: 204 });
+    }
+    // The address a condition asks: answers what the test queued, and the last of it from then on.
+    if (request.url === CHECK) {
+      world.checks.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
+      const [status, text] = world.checkAnswers.length > 1 ? world.checkAnswers.shift()! : (world.checkAnswers[0] ?? [200, ""]);
+      return new Response(text, { status });
     }
     world.hits.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
     const answer = world.answers.shift() ?? 200;
@@ -110,7 +117,7 @@ export default function ({ test, assert }: Tests) {
     const ok = checkSpec({ url: DEST });
     assert("spec" in ok);
     if ("spec" in ok) {
-      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null, comment: "" });
+      assert.equal(ok.spec, { url: DEST, method: "POST", headers: {}, body: null, time: null, recurrence: null, timeout: 30, retry: { max_trys: 1, delay: 30, backoff: "fixed" }, on_failure_url: null, comment: "", condition: null });
     }
     for (const url of ["http://exemplo.com/", "https://localhost/", "https://127.0.0.1/", "https://10.0.0.8/x", "https://192.168.1.1/", "https://172.20.0.1/", "https://169.254.169.254/latest", "https://[::1]/", "https://[fd00::1]/", "https://intranet/", "https://api.internal/", "https://user:pass@exemplo.com/", "ftp://exemplo.com", "exemplo.com", "https://0x7f.1/"]) {
       assert.equal(publicHttps(url), null, `refuses ${url}`);
@@ -226,7 +233,7 @@ export default function ({ test, assert }: Tests) {
     const [row] = await executions(app, send.id);
     assert.equal(
       { ...row, duration_ms: 0 },
-      { send_id: send.id, run: 0, attempt: 1, scheduled_at: send.time, started_at: send.time, duration_ms: 0, status_code: 200, error: null, response_body: "answer 200" },
+      { send_id: send.id, run: 0, attempt: 1, scheduled_at: send.time, started_at: send.time, duration_ms: 0, status_code: 200, error: null, response_body: "answer 200", skipped: false, condition_status_code: null, condition: null },
     );
     const [listed] = (await call(app, "GET", "/sends")).data.sends as Json[];
     assert.equal([listed!.id, listed!.status, listed!.last_status_code, listed!.recurrence, "headers" in listed!], [send.id, "concluido", 200, null, false]);
@@ -471,6 +478,103 @@ export default function ({ test, assert }: Tests) {
     assert.equal([world.hits.length, last.status_code, String(last.error).includes("CHAVE_2")], [2, null, true], "without the credential nothing is sent, and the history says why");
     assert.equal((await call(app, "PATCH", `/sends/${send.id}`, { body: "{{NAO_EXISTE}}" })).data.error.fields.body !== undefined, true);
     assert(!JSON.stringify([await get(app, send.id), await executions(app, send.id), (await call(app, "GET", "/credentials")).data]).includes("segredo"), "no route returns a value");
+  });
+
+  test("the contract of a condition: its request, its rule and the fields of each rule", () => {
+    const of = (condition: unknown) => checkSpec({ url: DEST, condition });
+    const spec = (condition: unknown) => {
+      const checked = of(condition);
+      return "spec" in checked ? checked.spec.condition : null;
+    };
+    const wrong = (condition: unknown) => {
+      const checked = of(condition);
+      return "fields" in checked ? Object.keys(checked.fields).sort() : [];
+    };
+    const base = { url: CHECK, method: "GET", headers: {}, body: null };
+    assert.equal(spec({ url: CHECK, when: "change" }), { ...base, when: "change", status: null, expect: null, match: null });
+    assert.equal(spec({ url: CHECK, when: "status" }), { ...base, when: "status", status: 200, expect: null, match: null });
+    assert.equal(spec({ url: CHECK, when: "body", expect: "pronto", method: "post", body: "{}" }), { ...base, method: "POST", body: "{}", when: "body", status: null, expect: "pronto", match: "equals" });
+    assert.equal(wrong({ when: "sometimes", url: "https://localhost/", headers: { Host: "x" }, extra: 1 }), ["condition.extra", "condition.headers", "condition.url", "condition.when"]);
+    assert.equal(wrong({ url: CHECK }), ["condition.when"]);
+    assert.equal(wrong({ url: CHECK, when: "change", status: 200, expect: "x", match: "contains" }), ["condition.expect", "condition.match", "condition.status"], "a field of another rule is a mistake");
+    assert.equal(wrong({ url: CHECK, when: "status", status: 99 }), ["condition.status"]);
+    assert.equal(wrong({ url: CHECK, when: "body", match: "regex" }), ["condition.expect", "condition.match"]);
+    assert.equal(wrong({ url: CHECK, when: "change", body: "x" }), ["condition.body"], "a GET takes no body");
+    assert.equal(wrong("change"), ["condition"]);
+  });
+
+  scene("a send that waits for a change goes out only when the answer of its condition is another", async (app, world) => {
+    const time = soon();
+    world.checkAnswers = [[200, "v1"], [200, "v1"], [500, "fora do ar"], [200, "v1"], [200, "v2"], [200, "v2"], [200, "v3"]];
+    const made = await create(app, { id: "repo", time, recurrence: { every: 1, unit: "hours", max_runs: 2 }, condition: { url: CHECK, when: "change", headers: { Accept: "text/plain" } } });
+    assert.equal([made.status, made.data.condition], [201, { url: CHECK, method: "GET", headers: { Accept: "********" }, body: null, when: "change", status: null, expect: null, match: null }]);
+
+    await app.runAlarms(time * 1000 + 3 * HOUR);
+    let send = await get(app, "repo");
+    assert.equal([world.checks.length, world.hits.length, send.status, send.run, send.runs_done, send.last_status_code], [4, 0, "agendado", 4, 0, null], "the first answer, the same answer and an error send nothing");
+    assert.equal([world.checks[0]!.method, world.checks[0]!.headers.accept, world.checks[1]!.headers["x-edge-send-run"]], ["GET", "text/plain", "1"]);
+
+    await app.runAlarms(time * 1000 + 5 * HOUR);
+    assert.equal(world.hits.map((hit) => hit.headers["x-edge-send-run"]), ["4"], "v2 goes out once, not again while it stays v2");
+    await app.runAlarms(time * 1000 + 100 * HOUR);
+    send = await get(app, "repo");
+    assert.equal([world.checks.length, world.hits.length, send.status, send.runs_done], [7, 2, "concluido", 2], "a run held back does not count for max_runs");
+    const rows = await executions(app, "repo");
+    assert.equal(rows.map((row) => [row.run, row.attempt, row.skipped, row.status_code, row.condition_status_code]), [
+      [0, 0, true, null, 200], [1, 0, true, null, 200], [2, 0, true, null, 500], [3, 0, true, null, 200], [4, 1, false, 200, 200], [5, 0, true, null, 200], [6, 1, false, 200, 200],
+    ]);
+    assert.equal([rows[0]!.condition, rows[1]!.condition, rows[4]!.condition], ["Primeira resposta guardada: o disparo sai quando ela mudar.", "A resposta não mudou.", "A resposta mudou."]);
+  });
+
+  scene("a condition on the status or on the body holds a send until the other side is ready", async (app, world) => {
+    const time = soon();
+    world.checkAnswers = [[404, ""], [200, "ainda não"], [200, " pronto\n"]];
+    assert.equal((await create(app, { id: "pelo-status", time, recurrence: { every: 1, unit: "hours", max_runs: 1 }, condition: { url: CHECK, when: "status", status: 200 } })).status, 201);
+    await app.runAlarms(time * 1000);
+    assert.equal([world.hits.length, (await executions(app, "pelo-status"))[0]!.condition], [0, "A consulta respondeu 404, e não 200."]);
+    await app.runAlarms(time * 1000 + HOUR);
+    assert.equal([world.hits.length, (await get(app, "pelo-status")).status], [1, "concluido"], "goes out the first time the condition is met, and that was its one run");
+
+    // The queue is down to its last answer, which is the one given from here on.
+    assert.equal((await create(app, { id: "pelo-corpo", time, condition: { url: CHECK, when: "body", expect: "pronto" } })).status, 201);
+    assert.equal((await create(app, { id: "contem", time, condition: { url: CHECK, when: "body", expect: "ront", match: "contains" } })).status, 201);
+    assert.equal((await create(app, { id: "outro-texto", time, on_failure_url: HOOK, condition: { url: CHECK, when: "body", expect: "ront" } })).status, 201);
+    await app.runAlarms(time * 1000);
+    assert.equal(world.hits.slice(1).map((hit) => hit.headers["x-edge-send-id"]).sort(), ["contem", "pelo-corpo"]);
+    const held = await get(app, "outro-texto");
+    assert.equal([held.status, held.last_status_code, world.hooks.length], ["concluido", null, 0], "a single send asks once: not met, it is over, and that is not a failure");
+    assert.equal((await executions(app, "outro-texto")).map((row) => [row.skipped, row.condition]), [[true, "A resposta não é o texto esperado."]]);
+  });
+
+  scene("the condition is asked once per run: a retry is of the delivery, and it uses credentials like the send", async (app, world) => {
+    const time = soon();
+    const condition = { url: CHECK, method: "POST", when: "status", headers: { Authorization: "Bearer {{TOKEN_DA_CONSULTA}}" }, body: '{"k":"{{TOKEN_DA_CONSULTA}}"}' };
+    const early = await create(app, { id: "com-retry", time, condition });
+    assert.equal([early.status, Object.keys(early.data.error.fields)], [400, ["condition.headers"]]);
+    await call(app, "PUT", "/credentials/TOKEN_DA_CONSULTA", { value: "segredo-da-consulta" });
+    assert.equal((await create(app, { id: "com-retry", time, retry: { max_trys: 3, delay: 60 }, condition })).status, 201);
+
+    world.answers = [500, 500, 200];
+    world.checkAnswers = [[200, ""], [503, ""]];
+    await app.runAlarms(time * 1000 + HOUR);
+    const rows = await executions(app, "com-retry");
+    assert.equal([world.checks.length, world.hits.length, (await get(app, "com-retry")).status], [1, 3, "concluido"], "the retries do not ask the condition again");
+    assert.equal([world.checks[0]!.headers.authorization, world.checks[0]!.body], ["Bearer segredo-da-consulta", '{"k":"segredo-da-consulta"}']);
+    assert.equal(rows.map((row) => [row.attempt, row.status_code, row.condition]), [[1, 500, "A consulta respondeu 200."], [2, 500, null], [3, 200, null]]);
+
+    // Editing: the mask keeps a header's stored value, a new condition replaces the old one, null removes it.
+    assert.equal((await create(app, { id: "editado", time: soon(DAY), condition })).status, 201);
+    const patch = (body: Json) => call(app, "PATCH", "/sends/editado", body);
+    const kept = await patch({ condition: { ...condition, headers: { Authorization: "********" }, status: 202 } });
+    assert.equal([kept.status, kept.data.condition.status, kept.data.condition.headers], [200, 202, { Authorization: "********" }]);
+    assert.equal(Object.keys((await patch({ condition: { url: CHECK, when: "change", headers: { "X-Novo": "********" } } })).data.error.fields), ["condition.headers"]);
+    assert.equal((await patch({ comment: "só o comentário" })).data.condition.status, 202, "an edit that does not mention the condition keeps it");
+    world.checkAnswers = [[202, ""]];
+    await app.runAlarms((await get(app, "editado")).next_run * 1000);
+    assert.equal([world.checks.at(-1)!.headers.authorization, world.hits.at(-1)!.headers["x-edge-send-id"]], ["Bearer segredo-da-consulta", "editado"]);
+    assert.equal((await create(app, { id: "sem-condicao", time: soon(DAY), condition })).status, 201);
+    assert.equal((await call(app, "PATCH", "/sends/sem-condicao", { condition: null })).data.condition, null);
+    assert(!JSON.stringify([await get(app, "editado"), await executions(app, "com-retry")]).includes("segredo"), "no route returns a value");
   });
 
   scene("an id may be 128 characters long, and nothing else is an id", async (app) => {
