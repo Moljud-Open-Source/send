@@ -1,6 +1,6 @@
 # Edge Send
 
-Scheduled HTTPS requests. You register a request (address, headers, body) and Edge Send delivers it at the chosen time, tries again when it fails and, if it recurs, repeats it: every 2 hours, every day, every week. A send may have a [condition](docs/api.md#condition): another request, asked first, whose answer (it changed, it has a status, it has a text or a field, it did not come, or several of these together) says whether the send goes out, which is how sends are chained to what happens elsewhere. It has an API for services and a panel for people.
+Scheduled HTTPS requests. You register a request (address, headers, body) and Edge Send delivers it at the chosen time, tries again when it fails and, if it recurs, repeats it: every 2 hours, every day, every week. A send may have a [condition](docs/api.md#condition): another request, asked first, whose answer is checked by rules such as "the status is 200", "the field `job.state` is `done`" or "the header `etag` changed", and says whether the send goes out, which is how sends are chained to what happens elsewhere. It has an API for services and a panel for people.
 
 Edge Send **keeps no users, passwords, sessions or API tokens**. All of that comes from [Chancela](https://github.com/Moljud-Open-Source/Chancela), the organization's user directory: someone who signs in to Chancela is signed in here too. On every request Edge Send asks Chancela who is calling, so being deactivated, losing a permission or having a token revoked takes effect at once.
 

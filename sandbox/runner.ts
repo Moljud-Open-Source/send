@@ -3,7 +3,7 @@ import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { sha256 } from "./ids.ts";
 import { erase, FINAL, loadState, record, RETENTION_MS, save, sendDb, type State } from "./store.ts";
-import { NUMERIC, type Match, type Rule, type Spec, type Unit } from "./validate.ts";
+import { NUMERIC, pieceOf, type Is, type Piece, type Rule, type Spec, type Unit } from "./validate.ts";
 
 // What happens when a send wakes: deliver, and decide when it wakes next.
 //
@@ -18,12 +18,13 @@ import { NUMERIC, type Match, type Rule, type Spec, type Unit } from "./validate
 // A send with a condition asks it first, once per run: another request, whose
 // answer says whether this run goes out. A run held back makes no request to
 // the destination, is kept in the history as skipped and does not count as a
-// run made. The check is not retried: the next run asks again. The condition
-// is one rule or several (all of them, or any of them), each about the status,
-// the body, one field of it, a change since last time, or there being no answer.
-// What the check answered can go on in the delivery, as `{{condition}}`,
-// `{{condition.FIELD}}` and `{{condition_status}}`: it is how one step hands
-// its result to the next.
+// run made. The check is not retried: the next run asks again.
+//
+// A condition is a list of rules, each a sentence about one piece of the
+// answer: "status is at_least 500", "body.state is equal done", "header.etag
+// is changed". The same names carry pieces of the answer into the delivery,
+// as `{{condition.status}}` or `{{condition.body.state}}`: it is how one step
+// hands its result to the next.
 //
 // The handler can run more than once for the same ring (see deps/alarms.ts),
 // so a delivery may be repeated: every request carries the headers
@@ -34,11 +35,11 @@ const UNIT_MS: Record<Unit, number> = { minutes: 60_000, hours: 3_600_000, days:
 const RESPONSE_LIMIT = 4096;
 /** How much of a condition's answer is read, to compare or to look into. */
 const CHECK_LIMIT = 1024 * 1024;
-/** How much of a condition's answer one `{{condition…}}` carries into the delivery, and all of them together. */
+/** How much of a condition's answer one `{{condition.…}}` carries into the delivery, and all of them together. */
 const VALUE_LIMIT = 8 * 1024;
 const VALUES_LIMIT = 64 * 1024;
-/** `{{condition}}`, `{{condition_status}}` and `{{condition.path.to.field}}`. What is between the braces names the value. */
-const VALUE = /\{\{(condition(?:_status|\.[^{}\s]{1,200})?)\}\}/g;
+/** `{{condition.status}}`, `{{condition.body}}`, `{{condition.body.path.to.field}}`, `{{condition.header.name}}`: after the dot, what a rule calls `what`. */
+const VALUE = /\{\{condition\.([^{}\s]{1,220})\}\}/g;
 const FAILURE_HOOK_TIMEOUT_MS = 10_000;
 /** A run of a recurring send that is late by less than this is still made; later than that, it is skipped. */
 export const LATE_START_MS = 60_000;
@@ -143,7 +144,7 @@ async function deliver(ctx: Ctx, state: State, attempt: number, values: Record<s
   }
   // After the credentials, never before: an answer that says "{{TOKEN}}" must not get a credential's value.
   const hand = (text: string, oneLine: boolean) =>
-    values === null ? text : text.replace(VALUE, (_all, name: string) => (oneLine ? (values[name] ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim() : (values[name] ?? "")));
+    values === null ? text : text.replace(VALUE, (all: string, name: string) => !Object.hasOwn(values, name) ? all : (oneLine ? (values[name] ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim() : (values[name] ?? "")));
   const body = filled.body === null ? null : hand(filled.body, false);
   const headers = new Headers();
   for (const [name, text] of Object.entries(filled.headers)) headers.set(name, hand(text, true)); // a header is one line
@@ -163,122 +164,118 @@ async function deliver(ctx: Ctx, state: State, attempt: number, values: Record<s
 }
 
 /**
- * What came of a condition. `seen` is what the `change` rules compare the next
- * answer with, when it moved; `values` is what the delivery's `{{condition…}}` become.
+ * What came of a condition. `seen` is what the `changed` rules compare the next
+ * answer with, when it moved; `values` is what the delivery's `{{condition.…}}` become.
  */
 type Check = { met: boolean; status_code: number | null; note: string; seen?: Record<string, string>; values: Record<string, string> };
 
 /** What the consulted address answered, or why there is no answer. */
-type Answer = { status: number; bytes: Uint8Array<ArrayBuffer>; text: string } | { failed: string };
-/** What one rule made of the answer. `value` is what it looked at; `seen` is the field and the hash a `change` rule would keep. */
-type Verdict = { met: boolean; note: string; value?: string; seen?: [path: string, hash: string] };
+type Answer = { status: number; headers: Headers; text: string; json?: { value: unknown } | null } | { failed: string };
+type Verdict = { met: boolean; note: string; seen?: [what: string, hash: string] };
+
+/** How a piece is called in the history. */
+function called(piece: Piece): string {
+  if (piece.kind === "status") return "O status";
+  if (piece.kind === "body") return "O corpo";
+  return piece.kind === "field" ? `O campo ${piece.name}` : piece.kind === "header" ? `O header ${piece.name}` : "A resposta";
+}
 
 /**
- * Reads fields of a JSON text, parsing it once: the field at `path` as text (a
- * string as it is, anything else as JSON), or why it could not be read.
- * `absent` tells a field that is not there from an answer that is not JSON.
+ * A piece of the answer as text, or why it is not there. A field of the JSON body
+ * that is a text goes as it is; any other value, as its JSON.
  */
-function fieldsOf(text: string): (path: string) => { value: string } | { note: string; absent: boolean } {
-  let parsed: { json: unknown } | null | undefined;
-  return (path) => {
-    if (parsed === undefined) {
-      try {
-        parsed = { json: JSON.parse(text) };
-      } catch {
-        parsed = null;
-      }
+function read(answer: Exclude<Answer, { failed: string }>, piece: Piece): { text: string } | { note: string; unreadable?: true } {
+  if (piece.kind === "status") return { text: String(answer.status) };
+  if (piece.kind === "header") {
+    const text = answer.headers.get(piece.name);
+    return text === null ? { note: `A resposta não tem o header ${piece.name}.` } : { text };
+  }
+  if (piece.kind !== "field") return { text: answer.text };
+  if (answer.json === undefined) {
+    try {
+      answer.json = { value: JSON.parse(answer.text) };
+    } catch {
+      answer.json = null;
     }
-    if (parsed === null) return { note: `A resposta não é um JSON: o campo ${path} não pôde ser lido.`, absent: false };
-    let at = parsed.json;
-    for (const part of path.split(".")) {
-      if (typeof at !== "object" || at === null || !Object.hasOwn(at, part)) return { note: `A resposta não tem o campo ${path}.`, absent: true };
-      at = (at as Record<string, unknown>)[part];
-    }
-    return { value: typeof at === "string" ? at : JSON.stringify(at) };
-  };
-}
-
-/** Whether number `a` compares with number `b` the way `match` says, and the words for it. */
-function numbers(a: number, b: number, match: Match): [met: boolean, words: string] {
-  if (match === "greater") return [a > b, "maior que"];
-  if (match === "greater_or_equal") return [a >= b, "maior ou igual a"];
-  if (match === "less") return [a < b, "menor que"];
-  if (match === "less_or_equal") return [a <= b, "menor ou igual a"];
-  return match === "not_equals" ? [a !== b, "diferente de"] : [a === b, "igual a"];
-}
-
-/** Whether `text` compares with `expect` the way `match` says, and how to say it. */
-function compare(text: string, expect: string, match: Match, subject: string): { met: boolean; note: string } {
-  const [a, b] = [text.trim(), expect.trim()];
-  if (NUMERIC.includes(match)) {
-    if (a === "" || !Number.isFinite(Number(a))) return { met: false, note: `${subject} não é um número.` };
-    const [met, words] = numbers(Number(a), Number(b), match);
-    return { met, note: `${subject} ${met ? "" : "não "}é ${words} ${b}.` };
   }
-  // The note says what was found; `not_equals` and `not_contains` are met when it was not.
-  const [holds, verb] =
-    match === "contains" || match === "not_contains" ? [text.includes(expect), "contém"]
-    : match === "starts_with" ? [a.startsWith(b), "começa com"]
-    : match === "ends_with" ? [a.endsWith(b), "termina com"]
-    : [a === b, "é"];
-  return { met: holds !== (match === "not_equals" || match === "not_contains"), note: `${subject} ${holds ? "" : "não "}${verb} o texto esperado.` };
+  if (answer.json === null) return { note: `O corpo não é um JSON: o campo ${piece.name} não pôde ser lido.`, unreadable: true };
+  let at = answer.json.value;
+  for (const part of piece.name.split(".")) {
+    if (typeof at !== "object" || at === null || !Object.hasOwn(at, part)) return { note: `O corpo não tem o campo ${piece.name}.` };
+    at = (at as Record<string, unknown>)[part];
+  }
+  return { text: typeof at === "string" ? at : JSON.stringify(at) };
 }
 
-/** One rule, asked of the answer. `seen` is what the `change` rules saw before, by field. */
-async function judge(rule: Rule, answer: Answer, field: ReturnType<typeof fieldsOf>, seen: Record<string, string>): Promise<Verdict> {
-  if ("failed" in answer) {
-    return rule.when === "error" ? { met: true, note: `A consulta não teve resposta: ${answer.failed}.` } : { met: false, note: `A consulta da condição falhou: ${answer.failed}.` };
+/** What each comparison finds, said of the piece: when it holds, and when it does not. */
+const FOUND: Record<Exclude<Is, "present" | "absent" | "changed">, [yes: string, no: string, flipped: boolean]> = {
+  equal: ["é igual a", "não é igual a", false], not_equal: ["é igual a", "não é igual a", true],
+  contains: ["contém", "não contém", false], not_contains: ["contém", "não contém", true],
+  starts_with: ["começa com", "não começa com", false], ends_with: ["termina com", "não termina com", false],
+  above: ["é maior que", "não é maior que", false], at_least: ["é maior ou igual a", "não é maior ou igual a", false],
+  below: ["é menor que", "não é menor que", false], at_most: ["é menor ou igual a", "não é menor ou igual a", false],
+};
+
+/** Whether `text` compares with `value` the way `is` says, before `not_` turns it around. Null: it had to be a number and is not. */
+function holds(text: string, value: string, is: keyof typeof FOUND): boolean | null {
+  const [a, b] = [text.trim(), value.trim()];
+  const number = (of: string) => (of === "" ? NaN : Number(of));
+  if (NUMERIC.includes(is)) {
+    if (!Number.isFinite(number(a))) return null;
+    return is === "above" ? number(a) > number(b) : is === "at_least" ? number(a) >= number(b) : is === "below" ? number(a) < number(b) : number(a) <= number(b);
   }
-  const { status, text } = answer;
-  if (rule.when === "error") return { met: false, note: `A consulta teve resposta: ${status}.` };
-  if (rule.when === "status") {
-    const match = rule.match ?? "equals";
-    const [met, words] = numbers(status, rule.status!, match);
-    if (match === "equals") return { met, value: text, note: met ? `A consulta respondeu ${status}.` : `A consulta respondeu ${status}, e não ${rule.status}.` };
-    return { met, value: text, note: `A consulta respondeu ${status}: ${met ? "" : "não "}é ${words} ${rule.status}.` };
-  }
-  // An error of the consulted address is not an answer to compare: it would look like a change, twice.
-  if (status < 200 || status > 299) return { met: false, note: `A consulta respondeu ${status}: só uma resposta 2xx é avaliada.` };
-  const path = rule.path ?? null;
-  const looked = path === null ? { value: text } : field(path);
-  if (rule.when === "body" && (rule.match === "exists" || rule.match === "not_exists")) {
-    if ("note" in looked && !looked.absent) return { met: false, note: looked.note };
-    const there = "value" in looked;
-    return { met: there === (rule.match === "exists"), note: there ? `A resposta tem o campo ${path}.` : `A resposta não tem o campo ${path}.`, ...(there ? { value: looked.value } : {}) };
-  }
-  if ("note" in looked) return { met: false, note: looked.note };
-  const value = looked.value;
-  if (rule.when === "body") return { ...compare(value, rule.expect ?? "", rule.match ?? "equals", path === null ? "A resposta" : `O campo ${path}`), value };
-  // With a path, only the field is compared: what else the answer carries (a date, a counter) is not a change.
-  const hash = `${status}:${await sha256(path === null ? answer.bytes : value)}`;
-  const key = path ?? "";
-  const subject = path === null ? "A resposta" : `O campo ${path}`;
-  if (!Object.hasOwn(seen, key)) return { met: false, seen: [key, hash], note: path === null ? "Primeira resposta guardada: o disparo sai quando ela mudar." : `Primeiro valor do campo ${path} guardado: o disparo sai quando ele mudar.` };
-  const met = hash !== seen[key];
-  return { met, seen: [key, hash], value, note: `${subject} ${met ? "" : "não "}mudou.` };
+  if (is === "contains" || is === "not_contains") return text.includes(value);
+  if (is === "starts_with") return a.startsWith(b);
+  if (is === "ends_with") return a.endsWith(b);
+  // Two numbers are equal as numbers: 200 and "200", 1 and "1.0".
+  return Number.isFinite(number(a)) && Number.isFinite(number(b)) ? number(a) === number(b) : a === b;
 }
 
-/** What the `change` rules of the send saw last, by field ("" is the whole body). Before there were several rules it was one hash. */
-function seenBy(state: State): Record<string, string> {
-  if (!state.seen) return {};
-  return typeof state.seen === "string" ? { [state.spec.condition?.path ?? ""]: state.seen } : state.seen;
+/** One rule, asked of the answer. `seen` is what the `changed` rules saw before, by `what`. */
+async function judge(rule: Rule, answer: Answer, seen: Record<string, string>): Promise<Verdict> {
+  const piece = pieceOf(rule.what)!;
+  // Without an answer there is nothing to look at: only "answer is absent" is met.
+  if ("failed" in answer) return { met: piece.kind === "answer" && rule.is === "absent", note: `A consulta não teve resposta: ${answer.failed}.` };
+  if (piece.kind === "answer") return { met: rule.is === "present", note: `A consulta teve resposta (status ${answer.status}).` };
+
+  const name = called(piece);
+  const got = read(answer, piece);
+  if (rule.is === "present" || rule.is === "absent") {
+    // A field that is not there is what `absent` asks for; a body that is not JSON answers neither.
+    if ("note" in got && got.unreadable) return { met: false, note: got.note };
+    const there = "text" in got && (piece.kind !== "body" || got.text !== "");
+    const note = "note" in got ? got.note : piece.kind === "body" ? `O corpo ${there ? "não " : ""}está vazio.` : `A resposta tem o ${piece.kind === "field" ? "campo" : "header"} ${"name" in piece ? piece.name : ""}.`;
+    return { met: there === (rule.is === "present"), note };
+  }
+  if ("note" in got) return { met: false, note: got.note };
+
+  if (rule.is === "changed") {
+    // An error page is not a new value: it would look like a change, twice. The status itself may change to anything.
+    if (piece.kind !== "status" && (answer.status < 200 || answer.status > 299)) return { met: false, note: `A consulta respondeu ${answer.status}: uma mudança só é vista em resposta 2xx.` };
+    const hash = await sha256(got.text);
+    if (!Object.hasOwn(seen, rule.what)) return { met: false, seen: [rule.what, hash], note: `${name}: primeiro valor guardado. A regra é atendida quando ele mudar.` };
+    const met = hash !== seen[rule.what];
+    return { met, seen: [rule.what, hash], note: `${name} ${met ? "" : "não "}mudou.` };
+  }
+
+  const [yes, no, flipped] = FOUND[rule.is];
+  const found = holds(got.text, rule.value ?? "", rule.is);
+  if (found === null) return { met: false, note: `${name} não é um número.` };
+  const subject = piece.kind === "status" ? `O status (${answer.status})` : name;
+  return { met: found !== flipped, note: `${subject} ${found ? yes : no} ${(rule.value ?? "").trim().slice(0, 80)}.` };
 }
 
-/** What each `{{condition…}}` of the send becomes: `whole` for `{{condition}}`, the status, and the fields asked for by name. */
-function handOff(spec: Spec, answer: Answer, field: ReturnType<typeof fieldsOf>, whole: string): Record<string, string> {
+/** What each `{{condition.…}}` of the send becomes. A piece that cannot be read (no answer, not JSON, not there) goes as nothing. */
+function handOff(spec: Spec, answer: Answer): Record<string, string> {
   const values: Record<string, string> = {};
   let room = VALUES_LIMIT;
   for (const text of [...Object.values(spec.headers), spec.body ?? ""]) {
     for (const [, name] of text.matchAll(VALUE)) {
-      if (name === undefined || Object.hasOwn(values, name)) continue;
-      let value = whole;
-      if (name === "condition_status") value = "failed" in answer ? "" : String(answer.status);
-      else if (name !== "condition") {
-        // A field that cannot be read (no answer, not JSON, not there) goes as nothing.
-        const looked = "failed" in answer ? null : field(name.slice("condition.".length));
-        value = looked && "value" in looked ? looked.value : "";
-      }
-      values[name] = value.slice(0, Math.min(VALUE_LIMIT, room));
+      const piece = pieceOf(name);
+      // What names no piece, such as `{{condition.x}}`, is text like any other: it goes as written.
+      if (name === undefined || !piece || piece.kind === "answer" || Object.hasOwn(values, name)) continue;
+      const got = "failed" in answer ? null : read(answer, piece);
+      values[name] = (got && "text" in got ? got.text : "").slice(0, Math.min(VALUE_LIMIT, room));
       room -= values[name]!.length;
     }
   }
@@ -300,26 +297,23 @@ async function check(ctx: Ctx, state: State): Promise<Check> {
   try {
     answer = await within(state.spec.timeout * 1000, async (signal) => {
       const response = await ctx.http.fetch(condition.url, { method: condition.method, headers, body: filled.body ?? undefined, redirect: "manual", signal });
-      const bytes = await firstBytes(response, CHECK_LIMIT);
-      return { status: response.status, bytes, text: new TextDecoder().decode(bytes) };
+      return { status: response.status, headers: response.headers, text: new TextDecoder().decode(await firstBytes(response, CHECK_LIMIT)) };
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     answer = { failed: message === "timeout" ? `sem resposta em ${state.spec.timeout} s` : message.slice(0, 300) };
   }
 
-  const group = condition.when === "all" || condition.when === "any" ? condition.when : null;
-  const rules: Rule[] = group ? (condition.rules ?? []) : [condition];
-  const field = fieldsOf("failed" in answer ? "" : answer.text);
-  const before = seenBy(state);
+  const { rules } = condition;
+  const before = state.seen ?? {};
   const verdicts: Verdict[] = [];
-  for (const rule of rules) verdicts.push(await judge(rule, answer, field, before));
+  for (const rule of rules) verdicts.push(await judge(rule, answer, before));
 
   const first = (met: boolean) => verdicts.findIndex((verdict) => verdict.met === met);
   let met: boolean;
   let note: string;
-  if (group === null) ({ met, note } = verdicts[0]!);
-  else if (group === "all") {
+  if (rules.length === 1) ({ met, note } = verdicts[0]!);
+  else if (condition.match === "all") {
     met = first(false) === -1;
     note = met ? `As ${rules.length} regras foram atendidas.` : `Regra ${first(false) + 1} de ${rules.length} não atendida: ${verdicts[first(false)]!.note}`;
   } else {
@@ -327,15 +321,13 @@ async function check(ctx: Ctx, state: State): Promise<Check> {
     note = met ? `Regra ${first(true) + 1} de ${rules.length} atendida: ${verdicts[first(true)]!.note}` : `Nenhuma das ${rules.length} regras foi atendida. ${verdicts.map((verdict) => verdict.note).join(" ")}`.slice(0, 600);
   }
 
-  // A change counts as seen when the send goes out for it, or when it is the first answer. Held back by
+  // A change counts as seen when the send goes out for it, or when it is the first value. Held back by
   // another rule, it is still a change the next time: "the commit changed and the tests passed" waits for both.
   let seen: Record<string, string> | undefined;
   for (const verdict of verdicts) {
     if (verdict.seen && (met || !Object.hasOwn(before, verdict.seen[0]))) (seen ??= { ...before })[verdict.seen[0]] = verdict.seen[1];
   }
-  // `{{condition}}` is what the one rule looked at; with several rules, the whole body.
-  const whole = group === null ? (verdicts[0]!.value ?? "") : "failed" in answer ? "" : answer.text;
-  return { met, status_code: "failed" in answer ? null : answer.status, note, values: met ? handOff(state.spec, answer, field, whole) : {}, ...(seen ? { seen } : {}) };
+  return { met, status_code: "failed" in answer ? null : answer.status, note, values: met ? handOff(state.spec, answer) : {}, ...(seen ? { seen } : {}) };
 }
 
 /** Tells `on_failure_url` that a run used up its attempts. Best effort: its own failure is only logged. */
@@ -411,15 +403,13 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
     // Kept before delivering: if this ring is repeated, the run goes out without asking again.
     current.passed = current.run;
     current.values = state.values = checked.values;
-    current.value = state.value = null;
     current.status = "executando";
     await save(ctx, db, current);
   }
 
   const started = Date.now();
-  // In a send without a condition `{{condition}}` is text like any other. (`value` is how a run begun before `values` existed kept it.)
-  const values = state.spec.condition ? (state.values ?? (typeof state.value === "string" ? { condition: state.value } : {})) : null;
-  const outcome = await deliver(ctx, state, attempt, values);
+  // In a send without a condition `{{condition.…}}` is text like any other.
+  const outcome = await deliver(ctx, state, attempt, state.spec.condition ? (state.values ?? {}) : null);
   const duration = Date.now() - started;
   const end = now + (Date.now() - began);
 
@@ -452,7 +442,6 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
 
   current.runs_done++;
   current.passed = null;
-  current.value = null;
   current.values = null;
   // A next run whose time passed while this one was out is still made, if it is late by less than a minute.
   if (recurrence) schedule(current, end, current.run + 1, LATE_START_MS);

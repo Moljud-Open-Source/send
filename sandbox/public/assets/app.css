@@ -235,10 +235,8 @@ a.btn:not(.primary):not(.danger){color:var(--ink)}
 td.url{max-width:380px;overflow-wrap:anywhere}
 .form{display:flex;flex-direction:column;gap:14px;margin-top:16px;max-width:820px}
 .form .panel{gap:14px}
-.rule{display:flex;flex-direction:column;gap:12px;padding:12px;border:1px solid var(--line);border-radius:10px}
-.rule-head{display:flex;align-items:flex-end;gap:8px}
-.rule-head .fld{flex:1}
-.rule-head .icon-btn{margin-bottom:4px}
+.rule-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.fld .rule-row select,.fld .rule-row input:not([type=checkbox]):not([type=radio]){flex:1 1 150px;width:auto;min-width:0}
 .rules{margin:4px 0 0;padding-left:18px}
 .hdr-row{display:flex;gap:8px;margin-bottom:8px}
 .hdr-row input{flex:1;min-width:0;height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:13px/1 var(--f-mono)}

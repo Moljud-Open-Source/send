@@ -1,5 +1,6 @@
 import type { App, Tests } from "../deps/testing.ts";
 import { canOf, SCHEMA } from "./chancela.ts";
+import { renewed } from "./store.ts";
 import { checkSpec, publicHttps } from "./validate.ts";
 
 // Nothing here reaches the network. Every test answers the app's outbound calls with
@@ -71,7 +72,7 @@ function outside(world: World) {
       world.checks.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
       const [status, text] = world.checkAnswers.length > 1 ? world.checkAnswers.shift()! : (world.checkAnswers[0] ?? [200, ""]);
       if (status === 0) await new Promise((resolve) => setTimeout(resolve, 1500));
-      return new Response(text, { status });
+      return new Response(text, { status: status || 200 });
     }
     world.hits.push({ url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body });
     const answer = world.answers.shift() ?? 200;
@@ -481,7 +482,7 @@ export default function ({ test, assert }: Tests) {
     assert(!JSON.stringify([await get(app, send.id), await executions(app, send.id), (await call(app, "GET", "/credentials")).data]).includes("segredo"), "no route returns a value");
   });
 
-  test("the contract of a condition: its request, its rule and the fields of each rule", () => {
+  test("the contract of a condition: its request, and rules that say what of the answer is how", () => {
     const of = (condition: unknown) => checkSpec({ url: DEST, condition });
     const spec = (condition: unknown) => {
       const checked = of(condition);
@@ -491,138 +492,75 @@ export default function ({ test, assert }: Tests) {
       const checked = of(condition);
       return "fields" in checked ? Object.keys(checked.fields).sort() : [];
     };
-    const base = { url: CHECK, method: "GET", headers: {}, body: null, path: null, rules: null };
-    assert.equal(spec({ url: CHECK, when: "change" }), { ...base, when: "change", status: null, expect: null, match: null });
-    assert.equal(spec({ url: CHECK, when: "status" }), { ...base, when: "status", status: 200, expect: null, match: null });
-    assert.equal(spec({ url: CHECK, when: "body", expect: "pronto", method: "post", body: "{}" }), { ...base, method: "POST", body: "{}", when: "body", status: null, expect: "pronto", match: "equals" });
-    assert.equal(wrong({ when: "sometimes", url: "https://localhost/", headers: { Host: "x" }, extra: 1 }), ["condition.extra", "condition.headers", "condition.url", "condition.when"]);
-    assert.equal(wrong({ url: CHECK }), ["condition.when"]);
-    assert.equal(wrong({ url: CHECK, when: "change", status: 200, expect: "x", match: "contains" }), ["condition.expect", "condition.match", "condition.status"], "a field of another rule is a mistake");
-    assert.equal(wrong({ url: CHECK, when: "status", status: 99 }), ["condition.status"]);
-    assert.equal(wrong({ url: CHECK, when: "body", match: "regex" }), ["condition.expect", "condition.match"]);
-    assert.equal(wrong({ url: CHECK, when: "change", body: "x" }), ["condition.body"], "a GET takes no body");
-    assert.equal(wrong("change"), ["condition"]);
-    assert.equal(spec({ url: CHECK, when: "body", expect: " 10 ", match: "greater", path: "data.count" }), { ...base, when: "body", status: null, expect: " 10 ", match: "greater", path: "data.count" });
-    assert.equal(spec({ url: CHECK, when: "change", path: "" })?.path, null);
-    assert.equal(wrong({ url: CHECK, when: "body", expect: "dez", match: "less" }), ["condition.expect"], "greater and less compare numbers");
-    assert.equal(wrong({ url: CHECK, when: "status", path: "a" }), ["condition.path"]);
-    assert.equal(wrong({ url: CHECK, when: "change", path: "a..b" }), ["condition.path"]);
+    const base = { url: CHECK, method: "GET", headers: {}, body: null, match: "all" };
+    const ok = { what: "status", is: "equal", value: 200 };
+    assert.equal(spec({ url: CHECK, rules: [ok] }), { ...base, rules: [{ what: "status", is: "equal", value: "200" }] }, "a number is kept as text");
+    assert.equal(
+      spec({ url: CHECK, method: "post", body: "{}", match: "any", rules: [{ what: "body.data.count", is: "above", value: " 10 " }, { what: "header.ETag", is: "changed" }, { what: "answer", is: "absent" }, { what: "body", is: "present", value: "" }] }),
+      { ...base, method: "POST", body: "{}", match: "any", rules: [{ what: "body.data.count", is: "above", value: " 10 " }, { what: "header.etag", is: "changed", value: null }, { what: "answer", is: "absent", value: null }, { what: "body", is: "present", value: null }] },
+    );
+    assert.equal(wrong({ match: "some", url: "https://localhost/", headers: { Host: "x" }, extra: 1 }), ["condition.extra", "condition.headers", "condition.match", "condition.rules", "condition.url"]);
+    assert.equal(wrong({ url: CHECK }), ["condition.rules"]);
+    assert.equal(wrong({ url: CHECK, rules: [] }), ["condition.rules"]);
+    assert.equal(wrong({ url: CHECK, rules: Array.from({ length: 11 }, () => ok) }), ["condition.rules"]);
+    assert.equal(wrong({ url: CHECK, body: "x", rules: [ok] }), ["condition.body"], "a GET takes no body");
+    assert.equal(wrong("changed"), ["condition"]);
+    assert.equal(wrong({ url: CHECK, rules: [
+      { what: "status", is: "equal" }, { what: "body..a", is: "changed" }, { what: "cookie", is: "present" }, "status", { what: "body", is: "above", value: "dez" },
+      { what: "answer", is: "equal", value: "x" }, { what: "status", is: "present" }, { what: "body", is: "changed", value: "x", when: "change" }, { what: "body", is: "like", value: "x" },
+    ] }), [
+      "condition.rules.0.value", "condition.rules.1.what", "condition.rules.2.what", "condition.rules.3", "condition.rules.4.value",
+      "condition.rules.5.is", "condition.rules.6.is", "condition.rules.7.value", "condition.rules.7.when", "condition.rules.8.is",
+    ], "each rule says where it is wrong");
 
-    // More ways to compare, a rule for no answer, and several rules at once.
-    const rule = { status: null, expect: null, match: null, path: null };
-    assert.equal(spec({ url: CHECK, when: "status", status: 500, match: "greater_or_equal" }), { ...base, when: "status", status: 500, expect: null, match: "greater_or_equal" });
-    assert.equal(spec({ url: CHECK, when: "body", match: "exists", path: "job.id" }), { ...base, when: "body", status: null, expect: null, match: "exists", path: "job.id" });
-    assert.equal(spec({ url: CHECK, when: "error" }), { ...base, when: "error", status: null, expect: null, match: null });
-    assert.equal(spec({ url: CHECK, when: "all", rules: [{ when: "status" }, { when: "body", path: "state", expect: "done", match: "starts_with" }, { when: "change", path: "sha" }, { when: "error" }] }), {
-      ...base, when: "all", status: null, expect: null, match: null,
-      rules: [{ ...rule, when: "status", status: 200 }, { ...rule, when: "body", expect: "done", match: "starts_with", path: "state" }, { ...rule, when: "change", path: "sha" }, { ...rule, when: "error" }],
+    // A condition stored in the earlier shape is read as today's rules.
+    const old = { url: CHECK, method: "GET", headers: {}, body: null, status: null, expect: null, match: null, path: null };
+    assert.equal(renewed({ ...old, when: "status", status: 200 } as any), { ...base, rules: [{ what: "status", is: "equal", value: "200" }] });
+    assert.equal(renewed({ ...old, when: "any", rules: [{ when: "change", path: "sha" }, { when: "status", status: 500, match: "greater_or_equal" }, { when: "body", expect: "ok", match: "contains" }, { when: "body", match: "not_exists", path: "a" }, { when: "error" }] } as any), {
+      ...base, match: "any",
+      rules: [{ what: "body.sha", is: "changed", value: null }, { what: "status", is: "at_least", value: "500" }, { what: "body", is: "contains", value: "ok" }, { what: "body.a", is: "absent", value: null }, { what: "answer", is: "absent", value: null }],
     });
-    assert.equal(wrong({ url: CHECK, when: "status", match: "contains" }), ["condition.match"], "a status is a number");
-    assert.equal(wrong({ url: CHECK, when: "body", match: "exists" }), ["condition.path"]);
-    assert.equal(wrong({ url: CHECK, when: "body", match: "not_exists", path: "a", expect: "x" }), ["condition.expect"]);
-    assert.equal(wrong({ url: CHECK, when: "body", match: "less_or_equal", expect: "dez" }), ["condition.expect"]);
-    assert.equal(wrong({ url: CHECK, when: "error", status: 500, path: "a" }), ["condition.path", "condition.status"]);
-    assert.equal(wrong({ url: CHECK, when: "body", expect: "x", rules: [{ when: "status" }] }), ["condition.rules"], "rules are only for all and any");
-    assert.equal(wrong({ url: CHECK, when: "any" }), ["condition.rules"]);
-    assert.equal(wrong({ url: CHECK, when: "any", rules: [] }), ["condition.rules"]);
-    assert.equal(wrong({ url: CHECK, when: "all", rules: Array.from({ length: 11 }, () => ({ when: "status" })) }), ["condition.rules"]);
-    assert.equal(wrong({ url: CHECK, when: "all", expect: "x", rules: [{ when: "status" }] }), ["condition.expect"], "in a group the fields of a rule are inside each rule");
-    assert.equal(wrong({ url: CHECK, when: "all", rules: [{ when: "status" }, { when: "any", rules: [] }, "status", { when: "body", url: CHECK }] }),
-      ["condition.rules.1.rules", "condition.rules.1.when", "condition.rules.2", "condition.rules.3.expect", "condition.rules.3.url"], "a group has no group inside, and each rule says where it is wrong");
   });
 
-  scene("several rules decide together, and a change held back by another rule is still a change the next time", async (app, world) => {
-    const time = soon();
-    const every = { every: 1, unit: "hours" };
-    const notes = async (id: string) => (await executions(app, id)).map((row) => row.condition);
-    // "The commit changed and its tests passed": the change is not lost while the tests run.
-    world.checkAnswers = [[200, '{"sha":"a","ci":"green"}'], [200, '{"sha":"b","ci":"pending"}'], [200, '{"sha":"b","ci":"green","by":{"name":"ana"}}'], [200, '{"sha":"b","ci":"green"}']];
-    assert.equal((await create(app, {
-      id: "commit-testado", time, recurrence: every, headers: { "X-Status": "{{condition_status}}", "X-By": "{{condition.by.name}}" }, body: '{"sha":"{{condition.sha}}","ci":"{{condition.ci}}","none":"{{condition.missing}}","all":{{condition}}}',
-      condition: { url: CHECK, when: "all", rules: [{ when: "change", path: "sha" }, { when: "body", path: "ci", expect: "green" }] },
-    })).status, 201);
-    await app.runAlarms(time * 1000 + 3 * HOUR);
-    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-run"], hit.headers["x-status"], hit.headers["x-by"], hit.body]), [
-      ["2", "200", "ana", '{"sha":"b","ci":"green","none":"","all":{"sha":"b","ci":"green","by":{"name":"ana"}}}'],
-    ], "goes out once, when both hold, and the delivery picks the fields it wants from the answer");
-    assert.equal(await notes("commit-testado"), [
-      "Regra 1 de 2 não atendida: Primeiro valor do campo sha guardado: o disparo sai quando ele mudar.", "Regra 2 de 2 não atendida: O campo ci não é o texto esperado.",
-      "As 2 regras foram atendidas.", "Regra 1 de 2 não atendida: O campo sha não mudou.",
-    ]);
-
-    // "It is down": no answer at all, or an answer of 500 or more.
-    await call(app, "POST", "/sends/commit-testado/pause");
-    world.hits.length = 0;
-    world.checkAnswers = [[200, "ok"], [0, ""], [503, "fora"], [404, ""]];
-    const later = soon(DAY);
-    assert.equal((await create(app, { id: "fora-do-ar", time: later, recurrence: every, timeout: 1, body: "status={{condition_status}};{{condition}}", condition: { url: CHECK, when: "any", rules: [{ when: "error" }, { when: "status", status: 500, match: "greater_or_equal" }] } })).status, 201);
-    await app.runAlarms(later * 1000 + 3 * HOUR);
-    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-run"], hit.body]), [["1", "status=;"], ["2", "status=503;fora"]]);
-    assert.equal(await notes("fora-do-ar"), [
-      "Nenhuma das 2 regras foi atendida. A consulta teve resposta: 200. A consulta respondeu 200: não é maior ou igual a 500.",
-      "Regra 1 de 2 atendida: A consulta não teve resposta: sem resposta em 1 s.",
-      "Regra 2 de 2 atendida: A consulta respondeu 503: é maior ou igual a 500.",
-      "Nenhuma das 2 regras foi atendida. A consulta teve resposta: 404. A consulta respondeu 404: não é maior ou igual a 500.",
-    ]);
-
-    // The other ways to compare. The address gives its last answer from here on.
-    await call(app, "POST", "/sends/fora-do-ar/pause");
-    world.hits.length = 0;
-    world.checkAnswers = [[200, '{"job":{"id":"j-7","done":10,"error":null},"state":"done: ok"}']];
-    const single = soon(2 * DAY);
-    const cases: Record<string, [Json, boolean, string]> = {
-      existe: [{ when: "body", match: "exists", path: "job.error" }, true, "A resposta tem o campo job.error."],
-      "nao-existe": [{ when: "body", match: "not_exists", path: "job.id" }, false, "A resposta tem o campo job.id."],
-      falta: [{ when: "body", match: "not_exists", path: "job.log" }, true, "A resposta não tem o campo job.log."],
-      comeca: [{ when: "body", match: "starts_with", path: "state", expect: "done" }, true, "O campo state começa com o texto esperado."],
-      termina: [{ when: "body", match: "ends_with", path: "state", expect: "failed" }, false, "O campo state não termina com o texto esperado."],
-      "ao-menos": [{ when: "body", match: "greater_or_equal", path: "job.done", expect: "10" }, true, "O campo job.done é maior ou igual a 10."],
-      "no-maximo": [{ when: "body", match: "less_or_equal", path: "job.done", expect: "9" }, false, "O campo job.done não é menor ou igual a 9."],
-      "nao-200": [{ when: "status", match: "not_equals" }, false, "A consulta respondeu 200: não é diferente de 200."],
-      "sem-erro": [{ when: "error" }, false, "A consulta teve resposta: 200."],
-    };
-    for (const [id, [condition]] of Object.entries(cases)) assert.equal((await create(app, { id, time: single, condition: { url: CHECK, ...condition } })).status, 201, id);
-    await app.runAlarms(single * 1000);
-    const went = world.hits.map((hit) => hit.headers["x-edge-send-id"]);
-    for (const [id, [, met, note]] of Object.entries(cases)) assert.equal([went.includes(id), await notes(id)], [met, [note]], id);
-  });
-
-  scene("a condition can look at one field of a JSON answer, compare it in more ways, and hand it to the delivery", async (app, world) => {
+  scene("a rule can look at one field of a JSON answer, and the delivery takes pieces of the answer by the same names", async (app, world) => {
     const time = soon();
     await call(app, "PUT", "/credentials/TOKEN_DO_PASSO", { value: "segredo-do-passo" });
     const every = { every: 1, unit: "hours" };
-    const body = (condition: Json) => ({ url: CHECK, when: "body", ...condition });
+    const one = (what: string, is: string, value?: string) => ({ url: CHECK, rules: [{ what, is, value }] });
     world.checkAnswers = [[200, '{"job":{"state":"running","done":3},"at":1}'], [200, "não é json"], [200, '{"job":{"state":"done {{TOKEN_DO_PASSO}}\\n","done":12},"at":2}']];
 
-    assert.equal((await create(app, { id: "campo", time, recurrence: { ...every, max_runs: 1 }, retry: { max_trys: 2, delay: 60 }, headers: { "X-State": "{{condition}}" }, body: '{"state":"{{condition}}","k":"{{TOKEN_DO_PASSO}}"}', condition: body({ path: "job.state", expect: "running", match: "not_equals" }) })).status, 201);
+    assert.equal((await create(app, {
+      id: "campo", time, recurrence: { ...every, max_runs: 1 }, retry: { max_trys: 2, delay: 60 }, headers: { "X-State": "{{condition.body.job.state}}" },
+      body: '{"state":"{{condition.body.job.state}}","k":"{{TOKEN_DO_PASSO}}","s":{{condition.status}},"x":"{{condition.nada}}"}', condition: one("body.job.state", "not_equal", "running"),
+    })).status, 201);
     world.answers = [200, 500, 200];
     await app.runAlarms(time * 1000);
     await app.runAlarms(time * 1000 + HOUR);
     assert.equal([world.checks.length, world.hits.length], [2, 0]);
     await app.runAlarms(time * 1000 + 3 * HOUR);
     assert.equal(world.hits.map((hit) => [hit.headers["x-state"], hit.body]), [
-      ["done {{TOKEN_DO_PASSO}}", '{"state":"done {{TOKEN_DO_PASSO}}\n","k":"segredo-do-passo"}'],
-    ], "the answer goes into the delivery as it came: a credential's name in it is not swapped");
-    assert.equal((await executions(app, "campo")).map((row) => row.condition), ["O campo job.state é o texto esperado.", "A resposta não é um JSON: o campo job.state não pôde ser lido.", "O campo job.state não é o texto esperado."]);
+      ["done {{TOKEN_DO_PASSO}}", '{"state":"done {{TOKEN_DO_PASSO}}\n","k":"segredo-do-passo","s":200,"x":"{{condition.nada}}"}'],
+    ], "the answer goes into the delivery as it came: a credential's name in it is not swapped, and what names no piece stays as written");
+    assert.equal((await executions(app, "campo")).map((row) => row.condition), ["O campo job.state é igual a running.", "O corpo não é um JSON: o campo job.state não pôde ser lido.", "O campo job.state não é igual a running."]);
 
     // From here on the address gives its last answer. A retry carries the same value without asking again.
     for (const [id, condition] of Object.entries({
-      maior: { path: "job.done", expect: "10", match: "greater" }, menor: { path: "job.done", expect: "10", match: "less" },
-      "nao-numero": { path: "job.state", expect: "10", match: "greater" }, "sem-campo": { path: "job.missing", expect: "x" }, "nao-contem": { expect: "running", match: "not_contains" },
-    })) assert.equal((await create(app, { id, time, body: "{{condition}}", retry: { max_trys: 2, delay: 60 }, condition: body(condition) })).status, 201, id);
+      maior: one("body.job.done", "above", "10"), menor: one("body.job.done", "below", "10"), "nao-numero": one("body.job.state", "above", "10"),
+      "sem-campo": one("body.job.missing", "equal", "x"), "nao-contem": one("body", "not_contains", "running"),
+    })) assert.equal((await create(app, { id, time, body: "{{condition.body.job.done}}", retry: { max_trys: 2, delay: 60 }, condition })).status, 201, id);
     world.hits.length = 0;
     world.checks.length = 0;
     world.answers = [500, 500];
     await app.runAlarms(time * 1000 + 4 * HOUR);
-    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-id"], hit.headers["x-edge-send-attempt"], hit.body.slice(0, 8)]).sort(), [["maior", "1", "12"], ["maior", "2", "12"], ["nao-contem", "1", '{"job":{'], ["nao-contem", "2", '{"job":{']]);
+    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-id"], hit.headers["x-edge-send-attempt"], hit.body]).sort(), [["maior", "1", "12"], ["maior", "2", "12"], ["nao-contem", "1", "12"], ["nao-contem", "2", "12"]]);
     assert.equal(world.checks.length, 5, "one question per send, none for the retries");
-    assert.equal([(await executions(app, "menor"))[0]!.condition, (await executions(app, "nao-numero"))[0]!.condition, (await executions(app, "sem-campo"))[0]!.condition, (await executions(app, "maior"))[0]!.condition],
-      ["O campo job.done não é menor que 10.", "O campo job.state não é um número.", "A resposta não tem o campo job.missing.", "O campo job.done é maior que 10."]);
+    assert.equal([(await executions(app, "menor"))[0]!.condition, (await executions(app, "nao-numero"))[0]!.condition, (await executions(app, "sem-campo"))[0]!.condition, (await executions(app, "maior"))[0]!.condition, (await executions(app, "nao-contem"))[0]!.condition],
+      ["O campo job.done não é menor que 10.", "O campo job.state não é um número.", "O corpo não tem o campo job.missing.", "O campo job.done é maior que 10.", "O corpo não contém running."]);
 
-    // `change` with a path: only the field counts, not what else the answer carries.
+    // `changed` on a field: only the field counts, not what else the answer carries.
     world.checkAnswers = [[200, '{"sha":"a","at":1}'], [200, '{"sha":"a","at":2}'], [200, '{"sha":"b","at":3}']];
     const later = soon(DAY);
-    assert.equal((await create(app, { id: "so-o-campo", time: later, recurrence: every, body: "sha={{condition}}", condition: { url: CHECK, when: "change", path: "sha" } })).status, 201);
+    assert.equal((await create(app, { id: "so-o-campo", time: later, recurrence: every, body: "sha={{condition.body.sha}}", condition: one("body.sha", "changed") })).status, 201);
     world.hits.length = 0;
     await app.runAlarms(later * 1000 + 2 * HOUR);
     assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-run"], hit.body]), [["2", "sha=b"]]);
@@ -632,8 +570,8 @@ export default function ({ test, assert }: Tests) {
   scene("a send that waits for a change goes out only when the answer of its condition is another", async (app, world) => {
     const time = soon();
     world.checkAnswers = [[200, "v1"], [200, "v1"], [500, "fora do ar"], [200, "v1"], [200, "v2"], [200, "v2"], [200, "v3"]];
-    const made = await create(app, { id: "repo", time, recurrence: { every: 1, unit: "hours", max_runs: 2 }, condition: { url: CHECK, when: "change", headers: { Accept: "text/plain" } } });
-    assert.equal([made.status, made.data.condition], [201, { url: CHECK, method: "GET", headers: { Accept: "********" }, body: null, when: "change", status: null, expect: null, match: null, path: null, rules: null }]);
+    const made = await create(app, { id: "repo", time, recurrence: { every: 1, unit: "hours", max_runs: 2 }, condition: { url: CHECK, headers: { Accept: "text/plain" }, rules: [{ what: "body", is: "changed" }] } });
+    assert.equal([made.status, made.data.condition], [201, { url: CHECK, method: "GET", headers: { Accept: "********" }, body: null, match: "all", rules: [{ what: "body", is: "changed", value: null }] }]);
 
     await app.runAlarms(time * 1000 + 3 * HOUR);
     let send = await get(app, "repo");
@@ -649,32 +587,35 @@ export default function ({ test, assert }: Tests) {
     assert.equal(rows.map((row) => [row.run, row.attempt, row.skipped, row.status_code, row.condition_status_code]), [
       [0, 0, true, null, 200], [1, 0, true, null, 200], [2, 0, true, null, 500], [3, 0, true, null, 200], [4, 1, false, 200, 200], [5, 0, true, null, 200], [6, 1, false, 200, 200],
     ]);
-    assert.equal([rows[0]!.condition, rows[1]!.condition, rows[4]!.condition], ["Primeira resposta guardada: o disparo sai quando ela mudar.", "A resposta não mudou.", "A resposta mudou."]);
+    assert.equal([rows[0]!.condition, rows[1]!.condition, rows[2]!.condition, rows[4]!.condition],
+      ["O corpo: primeiro valor guardado. A regra é atendida quando ele mudar.", "O corpo não mudou.", "A consulta respondeu 500: uma mudança só é vista em resposta 2xx.", "O corpo mudou."]);
   });
 
-  scene("a condition on the status or on the body holds a send until the other side is ready", async (app, world) => {
+  scene("a rule on the status or on the body holds a send until the other side is ready", async (app, world) => {
     const time = soon();
+    const one = (what: string, is: string, value: string | number) => ({ url: CHECK, rules: [{ what, is, value }] });
     world.checkAnswers = [[404, ""], [200, "ainda não"], [200, " pronto\n"]];
-    assert.equal((await create(app, { id: "pelo-status", time, recurrence: { every: 1, unit: "hours", max_runs: 1 }, condition: { url: CHECK, when: "status", status: 200 } })).status, 201);
+    assert.equal((await create(app, { id: "pelo-status", time, recurrence: { every: 1, unit: "hours", max_runs: 1 }, condition: one("status", "equal", 200) })).status, 201);
     await app.runAlarms(time * 1000);
-    assert.equal([world.hits.length, (await executions(app, "pelo-status"))[0]!.condition], [0, "A consulta respondeu 404, e não 200."]);
+    assert.equal([world.hits.length, (await executions(app, "pelo-status"))[0]!.condition], [0, "O status (404) não é igual a 200."]);
     await app.runAlarms(time * 1000 + HOUR);
     assert.equal([world.hits.length, (await get(app, "pelo-status")).status], [1, "concluido"], "goes out the first time the condition is met, and that was its one run");
 
     // The queue is down to its last answer, which is the one given from here on.
-    assert.equal((await create(app, { id: "pelo-corpo", time, condition: { url: CHECK, when: "body", expect: "pronto" } })).status, 201);
-    assert.equal((await create(app, { id: "contem", time, condition: { url: CHECK, when: "body", expect: "ront", match: "contains" } })).status, 201);
-    assert.equal((await create(app, { id: "outro-texto", time, on_failure_url: HOOK, condition: { url: CHECK, when: "body", expect: "ront" } })).status, 201);
+    assert.equal((await create(app, { id: "pelo-corpo", time, condition: one("body", "equal", "pronto") })).status, 201);
+    assert.equal((await create(app, { id: "contem", time, condition: one("body", "contains", "ront") })).status, 201);
+    assert.equal((await create(app, { id: "outro-texto", time, on_failure_url: HOOK, condition: one("body", "equal", "ront") })).status, 201);
     await app.runAlarms(time * 1000);
     assert.equal(world.hits.slice(1).map((hit) => hit.headers["x-edge-send-id"]).sort(), ["contem", "pelo-corpo"]);
     const held = await get(app, "outro-texto");
     assert.equal([held.status, held.last_status_code, world.hooks.length], ["concluido", null, 0], "a single send asks once: not met, it is over, and that is not a failure");
-    assert.equal((await executions(app, "outro-texto")).map((row) => [row.skipped, row.condition]), [[true, "A resposta não é o texto esperado."]]);
+    assert.equal((await executions(app, "outro-texto")).map((row) => [row.skipped, row.condition]), [[true, "O corpo não é igual a ront."]]);
   });
 
   scene("the condition is asked once per run: a retry is of the delivery, and it uses credentials like the send", async (app, world) => {
     const time = soon();
-    const condition = { url: CHECK, method: "POST", when: "status", headers: { Authorization: "Bearer {{TOKEN_DA_CONSULTA}}" }, body: '{"k":"{{TOKEN_DA_CONSULTA}}"}' };
+    const status = (value: number) => [{ what: "status", is: "equal", value }];
+    const condition = { url: CHECK, method: "POST", headers: { Authorization: "Bearer {{TOKEN_DA_CONSULTA}}" }, body: '{"k":"{{TOKEN_DA_CONSULTA}}"}', rules: status(200) };
     const early = await create(app, { id: "com-retry", time, condition });
     assert.equal([early.status, Object.keys(early.data.error.fields)], [400, ["condition.headers"]]);
     await call(app, "PUT", "/credentials/TOKEN_DA_CONSULTA", { value: "segredo-da-consulta" });
@@ -686,21 +627,82 @@ export default function ({ test, assert }: Tests) {
     const rows = await executions(app, "com-retry");
     assert.equal([world.checks.length, world.hits.length, (await get(app, "com-retry")).status], [1, 3, "concluido"], "the retries do not ask the condition again");
     assert.equal([world.checks[0]!.headers.authorization, world.checks[0]!.body], ["Bearer segredo-da-consulta", '{"k":"segredo-da-consulta"}']);
-    assert.equal(rows.map((row) => [row.attempt, row.status_code, row.condition]), [[1, 500, "A consulta respondeu 200."], [2, 500, null], [3, 200, null]]);
+    assert.equal(rows.map((row) => [row.attempt, row.status_code, row.condition]), [[1, 500, "O status (200) é igual a 200."], [2, 500, null], [3, 200, null]]);
 
     // Editing: the mask keeps a header's stored value, a new condition replaces the old one, null removes it.
     assert.equal((await create(app, { id: "editado", time: soon(DAY), condition })).status, 201);
     const patch = (body: Json) => call(app, "PATCH", "/sends/editado", body);
-    const kept = await patch({ condition: { ...condition, headers: { Authorization: "********" }, status: 202 } });
-    assert.equal([kept.status, kept.data.condition.status, kept.data.condition.headers], [200, 202, { Authorization: "********" }]);
-    assert.equal(Object.keys((await patch({ condition: { url: CHECK, when: "change", headers: { "X-Novo": "********" } } })).data.error.fields), ["condition.headers"]);
-    assert.equal((await patch({ comment: "só o comentário" })).data.condition.status, 202, "an edit that does not mention the condition keeps it");
+    const kept = await patch({ condition: { ...condition, headers: { Authorization: "********" }, rules: status(202) } });
+    assert.equal([kept.status, kept.data.condition.rules, kept.data.condition.headers], [200, [{ what: "status", is: "equal", value: "202" }], { Authorization: "********" }]);
+    assert.equal(Object.keys((await patch({ condition: { url: CHECK, rules: status(200), headers: { "X-Novo": "********" } } })).data.error.fields), ["condition.headers"]);
+    assert.equal((await patch({ comment: "só o comentário" })).data.condition.rules[0].value, "202", "an edit that does not mention the condition keeps it");
     world.checkAnswers = [[202, ""]];
     await app.runAlarms((await get(app, "editado")).next_run * 1000);
     assert.equal([world.checks.at(-1)!.headers.authorization, world.hits.at(-1)!.headers["x-edge-send-id"]], ["Bearer segredo-da-consulta", "editado"]);
     assert.equal((await create(app, { id: "sem-condicao", time: soon(DAY), condition })).status, 201);
     assert.equal((await call(app, "PATCH", "/sends/sem-condicao", { condition: null })).data.condition, null);
     assert(!JSON.stringify([await get(app, "editado"), await executions(app, "com-retry")]).includes("segredo"), "no route returns a value");
+  });
+
+  scene("several rules decide together, and a change held back by another rule is still a change the next time", async (app, world) => {
+    const time = soon();
+    const every = { every: 1, unit: "hours" };
+    const notes = async (id: string) => (await executions(app, id)).map((row) => row.condition);
+    // "The commit changed and its tests passed": the change is not lost while the tests run.
+    world.checkAnswers = [[200, '{"sha":"a","ci":"green"}'], [200, '{"sha":"b","ci":"pending"}'], [200, '{"sha":"b","ci":"green","by":{"name":"ana"}}'], [200, '{"sha":"b","ci":"green"}']];
+    assert.equal((await create(app, {
+      id: "commit-testado", time, recurrence: every, headers: { "X-Status": "{{condition.status}}", "X-By": "{{condition.body.by.name}}", "X-Type": "{{condition.header.Content-Type}}" },
+      body: '{"sha":"{{condition.body.sha}}","ci":"{{condition.body.ci}}","none":"{{condition.body.missing}}","all":{{condition.body}}}',
+      condition: { url: CHECK, rules: [{ what: "body.sha", is: "changed" }, { what: "body.ci", is: "equal", value: "green" }] },
+    })).status, 201);
+    await app.runAlarms(time * 1000 + 3 * HOUR);
+    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-run"], hit.headers["x-status"], hit.headers["x-by"], hit.headers["x-type"]?.split(";")[0], hit.body]), [
+      ["2", "200", "ana", "text/plain", '{"sha":"b","ci":"green","none":"","all":{"sha":"b","ci":"green","by":{"name":"ana"}}}'],
+    ], "goes out once, when both hold, and the delivery picks the pieces it wants from the answer");
+    assert.equal(await notes("commit-testado"), [
+      "Regra 1 de 2 não atendida: O campo sha: primeiro valor guardado. A regra é atendida quando ele mudar.", "Regra 2 de 2 não atendida: O campo ci não é igual a green.",
+      "As 2 regras foram atendidas.", "Regra 1 de 2 não atendida: O campo sha não mudou.",
+    ]);
+
+    // "It is down": no answer at all, or an answer of 500 or more.
+    await call(app, "POST", "/sends/commit-testado/pause");
+    world.hits.length = 0;
+    world.checkAnswers = [[200, "ok"], [0, ""], [503, "fora"], [404, ""]];
+    const later = soon(DAY);
+    assert.equal((await create(app, { id: "fora-do-ar", time: later, recurrence: every, timeout: 1, body: "status={{condition.status}};{{condition.body}}", condition: { url: CHECK, match: "any", rules: [{ what: "answer", is: "absent" }, { what: "status", is: "at_least", value: 500 }] } })).status, 201);
+    await app.runAlarms(later * 1000 + 3 * HOUR);
+    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-run"], hit.body]), [["1", "status=;"], ["2", "status=503;fora"]]);
+    assert.equal(await notes("fora-do-ar"), [
+      "Nenhuma das 2 regras foi atendida. A consulta teve resposta (status 200). O status (200) não é maior ou igual a 500.",
+      "Regra 1 de 2 atendida: A consulta não teve resposta: sem resposta em 1 s.",
+      "Regra 2 de 2 atendida: O status (503) é maior ou igual a 500.",
+      "Nenhuma das 2 regras foi atendida. A consulta teve resposta (status 404). O status (404) não é maior ou igual a 500.",
+    ]);
+
+    // Every piece and every way to compare. The address gives its last answer from here on.
+    await call(app, "POST", "/sends/fora-do-ar/pause");
+    world.hits.length = 0;
+    world.checkAnswers = [[200, '{"job":{"id":"j-7","done":10,"error":null},"state":"done: ok"}']];
+    const single = soon(2 * DAY);
+    const cases: Record<string, [what: string, is: string, value: string | undefined, met: boolean, note: string]> = {
+      existe: ["body.job.error", "present", undefined, true, "A resposta tem o campo job.error."],
+      "nao-existe": ["body.job.id", "absent", undefined, false, "A resposta tem o campo job.id."],
+      falta: ["body.job.log", "absent", undefined, true, "O corpo não tem o campo job.log."],
+      comeca: ["body.state", "starts_with", "done", true, "O campo state começa com done."],
+      termina: ["body.state", "ends_with", "failed", false, "O campo state não termina com failed."],
+      "ao-menos": ["body.job.done", "at_least", "10", true, "O campo job.done é maior ou igual a 10."],
+      "no-maximo": ["body.job.done", "at_most", "9", false, "O campo job.done não é menor ou igual a 9."],
+      "mesmo-numero": ["body.job.done", "equal", "10.0", true, "O campo job.done é igual a 10.0."],
+      "nao-200": ["status", "not_equal", "200", false, "O status (200) é igual a 200."],
+      respondeu: ["answer", "absent", undefined, false, "A consulta teve resposta (status 200)."],
+      header: ["header.Content-Type", "contains", "text/plain", true, "O header content-type contém text/plain."],
+      "sem-header": ["header.etag", "present", undefined, false, "A resposta não tem o header etag."],
+      "com-corpo": ["body", "absent", undefined, false, "O corpo não está vazio."],
+    };
+    for (const [id, [what, is, value]] of Object.entries(cases)) assert.equal((await create(app, { id, time: single, condition: { url: CHECK, rules: [{ what, is, value }] } })).status, 201, id);
+    await app.runAlarms(single * 1000);
+    const went = world.hits.map((hit) => hit.headers["x-edge-send-id"]);
+    for (const [id, [, , , met, note]] of Object.entries(cases)) assert.equal([went.includes(id), await notes(id)], [met, [note]], id);
   });
 
   scene("an id may be 128 characters long, and nothing else is an id", async (app) => {

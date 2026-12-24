@@ -214,10 +214,8 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     // A new time or recurrence starts the schedule over; anything else keeps the run it was waiting for.
     const rescheduled = "time" in body || "recurrence" in body;
     // Another condition has another answer: what was seen of the old one is not compared with it.
-    const whole = (condition: Spec["condition"]) => JSON.stringify(condition ? { ...condition, rules: condition.rules ?? null } : null); // `rules` is absent in older sends
-    if (whole(spec.condition) !== whole(state.spec.condition)) state.seen = null;
+    if (JSON.stringify(spec.condition ?? null) !== JSON.stringify(state.spec.condition ?? null)) state.seen = null;
     state.passed = null;
-    state.value = null;
     state.values = null;
     state.spec = spec;
     state.rev++;
