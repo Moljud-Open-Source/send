@@ -142,6 +142,69 @@ function table(heads, rows) {
 
 const blank = (title, text, ...more) => h("div", { class: "blank" }, h("b", null, title), h("br"), text, more);
 
+// ---- Export and import ----
+
+/** What defines a send: what POST /sends takes. The rest of what the API shows is its state. */
+const SCHEMA = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
+const MAX_IMPORT = 1024 * 1024;
+const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Downloads the definition of a send as a JSON file. Header values come masked, as the API shows them. */
+async function exportSchema(id) {
+  const result = await call("GET", path(id));
+  if (!result.ok) return toast(problem(result));
+  const schema = Object.fromEntries(SCHEMA.filter((key) => key in result.data).map((key) => [key, result.data[key]]));
+  const link = h("a", { href: URL.createObjectURL(new Blob([`${JSON.stringify(schema, null, 2)}\n`], { type: "application/json" })), download: `${id}.json` });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  toast("Schema exportado. Os valores dos headers não vão no arquivo.");
+}
+
+/** What was read from a file, in the shape the form fills itself from, or null when it is not a send. */
+function draftOf(data) {
+  if (!isObject(data)) return null;
+  const text = (value) => (typeof value === "string" ? value : value === null || value === undefined ? null : isObject(value) || Array.isArray(value) ? JSON.stringify(value) : String(value));
+  const number = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+  // A masked value is one the export did not carry: the person types it again.
+  const headers = (value) => Object.fromEntries(Object.entries(isObject(value) ? value : {}).map(([name, one]) => [name, one === MASK ? "" : (text(one) ?? "")]));
+  const compares = (list, key) => (Array.isArray(list) ? list : []).filter(isObject).slice(0, MAX_COMPARES).map((one) => ({ [key]: text(one[key]), is: text(one.is) ?? "equal", value: text(one.value) }));
+  const recurrence = isObject(data.recurrence) ? data.recurrence : null;
+  const retry = isObject(data.retry) ? data.retry : null;
+  const condition = isObject(data.condition) ? data.condition : null;
+  const expect = isObject(condition?.expect) ? condition.expect : {};
+  const status = isObject(expect.status) ? { min: number(expect.status.min), max: number(expect.status.max) } : null;
+  return {
+    id: text(data.id) ?? "", url: text(data.url) ?? "", method: text(data.method), headers: headers(data.headers), body: text(data.body),
+    time: number(data.time),
+    recurrence: recurrence && { every: number(recurrence.every), unit: text(recurrence.unit), end_time: number(recurrence.end_time), max_runs: number(recurrence.max_runs) },
+    timeout: number(data.timeout),
+    retry: retry && { max_trys: number(retry.max_trys), delay: number(retry.delay), backoff: text(retry.backoff) },
+    on_failure_url: text(data.on_failure_url), comment: text(data.comment) ?? "",
+    condition: condition && {
+      url: text(condition.url) ?? "", method: text(condition.method), headers: headers(condition.headers), body: text(condition.body), on: text(condition.on),
+      expect: { status: status && status.min !== null ? status : null, headers: compares(expect.headers, "name"), body: compares(expect.body, "field") },
+    },
+  };
+}
+
+/** Reads a JSON file with the definition of a send and opens the form filled with it. Nothing is registered yet. */
+async function importFile(file) {
+  if (!file) return;
+  if (file.size > MAX_IMPORT) return toast("Arquivo grande demais: o limite é 1 MB.");
+  let draft = null;
+  try {
+    draft = draftOf(JSON.parse(await file.text()));
+  } catch {
+    return toast("O arquivo não é um JSON válido.");
+  }
+  if (!draft) return toast("O JSON deve ser um objeto com os campos de um disparo.");
+  drawForm(null, draft);
+  const blanks = [draft.headers, draft.condition?.headers ?? {}].some((headers) => Object.values(headers).includes(""));
+  toast(blanks ? "JSON importado. Preencha os valores dos headers: eles não vão no arquivo." : "JSON importado. Confira os campos e cadastre.");
+}
+
 // ---- The list ----
 
 async function drawList() {
@@ -189,7 +252,8 @@ async function drawList() {
     h("td", null, statePill(send.status)),
     h("td", null, when(send.next_run)),
     h("td", null, every(send.recurrence)),
-    h("td", null, statusCode(send.last_status_code))));
+    h("td", null, statusCode(send.last_status_code)),
+    h("td", { class: "acts" }, h("button", { class: "btn sm", type: "button", title: "Baixar a definição deste disparo em JSON", onclick: () => exportSchema(send.id) }, "Exportar schema"))));
   const pager = (L.trail.length > 1 || next) && h("div", { class: "pager" },
     h("button", { class: "btn", type: "button", disabled: L.trail.length < 2, onclick: () => {
       L.trail.pop();
@@ -202,7 +266,7 @@ async function drawList() {
     } }, "Próxima", icon("right")));
 
   fill(root, head, filters,
-    sends.length > 0 ? table(["Id", "Destino", "Estado", "Próxima execução", "Recorrência", "Último status"], rows)
+    sends.length > 0 ? table(["Id", "Destino", "Estado", "Próxima execução", "Recorrência", "Último status", ""], rows)
       : filtered ? blank("Nada encontrado.", "Nenhum disparo combina com a busca e os filtros.")
         : blank("Nenhum disparo ainda.", "Cadastre o primeiro aqui, ou pela API com POST /sends.", canEdit() && [h("br"), h("a", { class: "btn primary", href: "#/novo" }, icon("plus"), "Novo disparo")]),
     pager);
@@ -210,32 +274,34 @@ async function drawList() {
 
 // ---- The form ----
 
-function drawForm(send) {
+/** The form of a new send (`send` null), filled from an imported `draft` if there is one, or of the send being edited. */
+function drawForm(send, draft = null) {
   const editing = send !== null;
+  const from = send ?? draft;
   const input = (attrs) => h("input", attrs);
   const number = (value, min, max) => input({ type: "number", min, max, step: 1, value: value ?? "", inputMode: "numeric" });
   const opt = (value, text, current) => h("option", { value, selected: value === current }, text);
   const whole = (control) => (control.value.trim() === "" ? null : Number(control.value));
 
-  const id = input({ type: "text", value: send?.id ?? "", disabled: editing, placeholder: "mensagem-caso-3", maxLength: 128, autocomplete: "off", spellcheck: false });
-  const url = input({ type: "url", value: send?.url ?? "", placeholder: "https://app-de-envio.com.br/send/", spellcheck: false });
-  const method = h("select", null, ["POST", "GET", "PUT", "PATCH", "DELETE"].map((name) => opt(name, name, send?.method ?? "POST")));
-  const body = h("textarea", { class: "codearea", rows: 6, spellcheck: false, placeholder: '{"mensagem":"o seu processo teve um novo andamento"}' }, send?.body ?? "");
+  const id = input({ type: "text", value: from?.id ?? "", disabled: editing, placeholder: "mensagem-caso-3", maxLength: 128, autocomplete: "off", spellcheck: false });
+  const url = input({ type: "url", value: from?.url ?? "", placeholder: "https://app-de-envio.com.br/send/", spellcheck: false });
+  const method = h("select", null, ["POST", "GET", "PUT", "PATCH", "DELETE"].map((name) => opt(name, name, from?.method ?? "POST")));
+  const body = h("textarea", { class: "codearea", rows: 6, spellcheck: false, placeholder: '{"mensagem":"o seu processo teve um novo andamento"}' }, from?.body ?? "");
   // A send being edited keeps its time unless the person changes it: only then is the schedule started over.
-  const startedAt = editing ? toLocalInput(send.time) : "";
+  const startedAt = from ? toLocalInput(from.time) : "";
   const time = input({ type: "datetime-local", step: 1, value: startedAt });
-  const repeat = input({ type: "checkbox", checked: Boolean(send?.recurrence) });
-  const everyN = number(send?.recurrence?.every ?? 1, 1);
-  const unit = h("select", null, Object.entries(UNITS).map(([value, [, many]]) => opt(value, many, send?.recurrence?.unit ?? "hours")));
-  const endTime = input({ type: "datetime-local", step: 1, value: toLocalInput(send?.recurrence?.end_time) });
-  const maxRuns = number(send?.recurrence?.max_runs, 1);
-  const timeout = number(send?.timeout ?? 30, 1, 300);
-  const trys = number(send?.retry?.max_trys ?? 1, 1, 20);
-  const delay = number(send?.retry?.delay ?? 30, 1, 86400);
-  const backoff = h("select", null, opt("fixed", "Fixo: sempre a mesma espera", send?.retry?.backoff ?? "fixed"), opt("exponential", "Exponencial: a espera dobra a cada tentativa", send?.retry?.backoff));
-  const failure = input({ type: "url", value: send?.on_failure_url ?? "", placeholder: "https://app-de-envio.com.br/falhas/", spellcheck: false });
+  const repeat = input({ type: "checkbox", checked: Boolean(from?.recurrence) });
+  const everyN = number(from?.recurrence?.every ?? 1, 1);
+  const unit = h("select", null, Object.entries(UNITS).map(([value, [, many]]) => opt(value, many, from?.recurrence?.unit ?? "hours")));
+  const endTime = input({ type: "datetime-local", step: 1, value: toLocalInput(from?.recurrence?.end_time) });
+  const maxRuns = number(from?.recurrence?.max_runs, 1);
+  const timeout = number(from?.timeout ?? 30, 1, 300);
+  const trys = number(from?.retry?.max_trys ?? 1, 1, 20);
+  const delay = number(from?.retry?.delay ?? 30, 1, 86400);
+  const backoff = h("select", null, opt("fixed", "Fixo: sempre a mesma espera", from?.retry?.backoff ?? "fixed"), opt("exponential", "Exponencial: a espera dobra a cada tentativa", from?.retry?.backoff));
+  const failure = input({ type: "url", value: from?.on_failure_url ?? "", placeholder: "https://app-de-envio.com.br/falhas/", spellcheck: false });
 
-  const comment = h("textarea", { rows: 2, maxlength: 500, placeholder: "O que é este disparo e para que serve" }, send?.comment ?? "");
+  const comment = h("textarea", { rows: 2, maxlength: 500, placeholder: "O que é este disparo e para que serve" }, from?.comment ?? "");
 
   /** An editable list of headers. Stored ones come with the mask in place of their values. */
   const headerList = (stored) => {
@@ -247,7 +313,7 @@ function drawForm(send) {
         h("button", { class: "icon-btn", type: "button", ariaLabel: "Remover header", title: "Remover", onclick: () => row.remove() }, icon("x")));
       rows.append(row);
     };
-    for (const name of Object.keys(stored ?? {})) add(name, MASK);
+    for (const [name, value] of Object.entries(stored ?? {})) add(name, editing ? MASK : value);
     const read = () => {
       const headers = {};
       for (const row of rows.children) {
@@ -258,10 +324,10 @@ function drawForm(send) {
     };
     return { rows, read, button: h("button", { class: "btn sm", type: "button", onclick: () => add() }, icon("plus"), "Adicionar header") };
   };
-  const mainHeaders = headerList(send?.headers);
+  const mainHeaders = headerList(from?.headers);
 
   // The condition: another request, asked before each run, whose answer says whether the send goes out.
-  const before = send?.condition ?? null;
+  const before = from?.condition ?? null;
   const conditional = input({ type: "checkbox", checked: Boolean(before) });
   const cUrl = input({ type: "url", value: before?.url ?? "", placeholder: "https://api.exemplo.com/versao", spellcheck: false });
   const cMethod = h("select", null, ["GET", "POST", "PUT", "PATCH", "DELETE"].map((name) => opt(name, name, before?.method ?? "GET")));
@@ -397,6 +463,7 @@ function drawForm(send) {
     return data;
   };
 
+  const picker = h("input", { type: "file", accept: ".json,application/json", hidden: true, ariaLabel: "Arquivo JSON do disparo", onchange: () => importFile(picker.files[0]) });
   const back = editing ? `#/s/${encodeURIComponent(send.id)}` : "#/";
   const submit = h("button", { class: "btn primary", type: "submit" }, editing ? "Salvar alterações" : "Cadastrar disparo");
   const form = h("form", { class: "form", novalidate: true, onsubmit: async (event) => {
@@ -451,7 +518,9 @@ function drawForm(send) {
 
   fill($("view"),
     h("a", { class: "back", href: back }, icon("left", 14), editing ? send.id : "Disparos"),
-    h("div", { class: "head" }, h("h2", null, editing ? "Editar disparo" : "Novo disparo")),
+    h("div", { class: "head" },
+      h("div", null, h("h2", null, editing ? "Editar disparo" : "Novo disparo"), !editing && h("p", { class: "lead" }, "Preencha os campos, ou importe o JSON de um disparo: o arquivo de “Exportar schema” ou o corpo de um POST /sends.")),
+      !editing && h("div", { class: "actions" }, picker, h("button", { class: "btn", type: "button", onclick: () => picker.click() }, "Importar JSON"))),
     form);
   (editing ? url : id).focus();
 }
@@ -482,11 +551,12 @@ async function drawSend(id, editing) {
     toast(answer.ok ? done : problem(answer));
     drawSend(id, false);
   };
-  const actions = h("div", { class: "actions w" },
-    (send.status === "agendado" || send.status === "executando") && h("button", { class: "btn", type: "button", onclick: () => act("pause", "Disparo pausado.") }, "Pausar"),
-    send.status === "pausado" && h("button", { class: "btn primary", type: "button", onclick: () => act("resume", "Disparo retomado.") }, "Retomar"),
-    waiting && h("a", { class: "btn", href: `#/s/${encodeURIComponent(id)}/editar` }, icon("edit"), "Editar"),
-    h("button", { class: "btn danger", type: "button", onclick: () =>
+  const actions = h("div", { class: "actions" },
+    (send.status === "agendado" || send.status === "executando") && h("button", { class: "btn w", type: "button", onclick: () => act("pause", "Disparo pausado.") }, "Pausar"),
+    send.status === "pausado" && h("button", { class: "btn primary w", type: "button", onclick: () => act("resume", "Disparo retomado.") }, "Retomar"),
+    waiting && h("a", { class: "btn w", href: `#/s/${encodeURIComponent(id)}/editar` }, icon("edit"), "Editar"),
+    h("button", { class: "btn", type: "button", title: "Baixar a definição deste disparo em JSON", onclick: () => exportSchema(id) }, "Exportar schema"),
+    h("button", { class: "btn danger w", type: "button", onclick: () =>
       confirmModal("Excluir disparo", `Excluir "${id}"? O agendamento e o histórico são apagados, e isso não pode ser desfeito.`, "Excluir", async () => {
         const answer = await call("DELETE", path(id));
         if (!answer.ok) return toast(problem(answer));
