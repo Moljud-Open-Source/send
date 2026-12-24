@@ -26,55 +26,57 @@ export type Spec = {
 };
 
 /**
- * A request made before each run, and the rules its answer must meet for the send
- * to go out: all of them, or any of them.
+ * A request made before each run, and the answer expected of it. The send goes out
+ * when the answer is the expected one (`on` "match") or when it is not, which
+ * includes no answer at all (`on` "mismatch": the send is the alert).
  */
 export type Condition = {
   url: string;
   method: Method;
   headers: Record<string, string>;
   body: string | null;
-  match: "all" | "any";
-  rules: Rule[];
+  on: "match" | "mismatch";
+  expect: Expect;
 };
 
 /**
- * One rule reads as a sentence: `what` `is` `value`. "status is at_least 500",
- * "body.job.state is equal done", "header.etag is changed", "answer is absent".
- *
- * `what` names a piece of the answer, the same way `{{condition.…}}` does in the delivery:
- * - `status`: the status, a number;
- * - `body`: the whole body, as text;
- * - `body.` and a path ("body.data.status", "body.items.0.name"): one field of a JSON body;
- * - `header.` and a name ("header.etag"): one header of the answer;
- * - `answer`: the answer itself, which is `present` or `absent` (network error, timeout).
+ * The expected answer, part by part. Every part given must hold:
+ * - `status`: the status is in this range (null: any status);
+ * - `headers`: each comparison holds for the header it names;
+ * - `body`: each comparison holds for the whole body, or for the `field` of a JSON
+ *   body it names ("data.status", "items.0.name").
  */
-export type Rule = {
-  what: string;
-  is: Is;
-  /** What to compare with, as text. Null with `present`, `absent` and `changed`, which compare with nothing. */
-  value: string | null;
+export type Expect = {
+  status: { min: number; max: number } | null;
+  headers: (Compare & { name: string })[];
+  body: (Compare & { field: string | null })[];
 };
+
+/** How a header or the body compares, and with what. `value` is null with `present`, `absent` and `changed`, which compare with nothing. */
+export type Compare = { is: Is; value: string | null };
 export const IS = ["equal", "not_equal", "contains", "not_contains", "starts_with", "ends_with", "above", "at_least", "below", "at_most", "present", "absent", "changed"] as const;
 export type Is = (typeof IS)[number];
 /** These compare numbers. */
 export const NUMERIC: readonly Is[] = ["above", "at_least", "below", "at_most"];
 /** These take no `value`. */
 export const ALONE: readonly Is[] = ["present", "absent", "changed"];
-export const MAX_RULES = 10;
+export const MAX_COMPARES = 10;
 const MAX_VALUE = 8 * 1024;
 
-/** A piece of the answer, as `what` and `{{condition.…}}` name it. `name` is the path of a field or the name of a header. */
-export type Piece = { kind: "status" | "body" | "answer" } | { kind: "field" | "header"; name: string };
+/**
+ * A piece of the answer, as the delivery names it in `{{condition.…}}`: `status`, `body`,
+ * `body.` and the path of a field, `header.` and a name.
+ */
+export type Piece = { kind: "status" | "body" } | { kind: "field" | "header"; name: string };
+
+/** Whether `path` is the path of a field in a JSON: parts separated by dots, none empty. */
+const isPath = (path: unknown): path is string => typeof path === "string" && path.length <= 200 && !path.split(".").some((part) => part.trim() === "");
 
 /** The piece `what` names, or null when it names none. */
 export function pieceOf(what: unknown): Piece | null {
-  if (typeof what !== "string" || what.length > 220) return null;
-  if (what === "status" || what === "body" || what === "answer") return { kind: what };
-  if (what.startsWith("body.")) {
-    const name = what.slice(5);
-    return name.split(".").some((part) => part.trim() === "") ? null : { kind: "field", name };
-  }
+  if (typeof what !== "string") return null;
+  if (what === "status" || what === "body") return { kind: what };
+  if (what.startsWith("body.")) return isPath(what.slice(5)) ? { kind: "field", name: what.slice(5) } : null;
   if (what.startsWith("header.")) return HEADER_NAME.test(what.slice(7)) ? { kind: "header", name: what.slice(7).toLowerCase() } : null;
   return null;
 }
@@ -96,8 +98,7 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
 /** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
 const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
 const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
-const CONDITION_FIELDS = ["url", "method", "headers", "body", "match", "rules"];
-const RULE_FIELDS = ["what", "is", "value"];
+const CONDITION_FIELDS = ["url", "method", "headers", "body", "on", "expect"];
 
 /** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
 export const MASK = "********";
@@ -194,37 +195,75 @@ function checkRetry(value: unknown, fields: Fields): Retry {
   return { max_trys: trys as number, delay: delay as number, backoff: backoff as Retry["backoff"] };
 }
 
-/** One rule of a condition. `at` is where it is, for the messages ("condition.rules.0."). */
-function checkRule(entry: Record<string, unknown>, fields: Fields, at: string): Rule {
-  for (const key of Object.keys(entry)) if (!RULE_FIELDS.includes(key)) fields[`${at}${key}`] = "Campo desconhecido.";
-
-  const piece = pieceOf(entry.what);
-  // A header's name is stored in small letters, which is how it is read.
-  const what = piece?.kind === "header" ? `header.${piece.name}` : (entry.what as string);
-  if (!piece) fields[`${at}what`] = "Use status, body, body.campo (como body.data.status), header.nome (como header.etag) ou answer.";
-
+/** `is` and `value` of one comparison. `at` is where it is, for the messages ("condition.expect.body.0."). */
+function checkCompare(entry: Record<string, unknown>, fields: Fields, at: string, alarm: boolean): Compare {
   const is = entry.is as Is;
   if (!(IS as readonly unknown[]).includes(is)) fields[`${at}is`] = `Use ${IS.join(", ")}.`;
-  else if (piece?.kind === "answer" && is !== "present" && is !== "absent") fields[`${at}is`] = "Com answer, use present (houve resposta) ou absent (não houve).";
-  else if (piece?.kind === "status" && (is === "present" || is === "absent")) fields[`${at}is`] = "Toda resposta tem status: compare-o com um valor, ou use answer.";
+  // "It is not what it was" is true of the very first answer: an alert would go out for nothing.
+  else if (is === "changed" && alarm) fields[`${at}is`] = "Com on = mismatch não se usa changed.";
 
-  // A number is welcome where a number is meant: {"what": "status", "is": "equal", "value": 200}.
+  // A number is welcome where a number is meant: {"is": "above", "value": 10}.
   const given = entry.value ?? null;
   const value = typeof given === "number" && Number.isFinite(given) ? String(given) : given;
   if (ALONE.includes(is)) {
     if (value !== null && value !== "") fields[`${at}value`] = "Com present, absent e changed não há valor.";
-    return { what, is, value: null };
+    return { is, value: null };
   }
   if (typeof value !== "string" || value.trim() === "") fields[`${at}value`] = "Informe o valor a comparar.";
   else if (bytes(value) > MAX_VALUE) fields[`${at}value`] = "O valor passa de 8 KB.";
   else if (NUMERIC.includes(is) && !Number.isFinite(Number(value))) fields[`${at}value`] = "Com above, at_least, below e at_most, informe um número.";
-  return { what, is, value: value as string };
+  return { is, value: value as string };
+}
+
+/** A list of comparisons of the expected answer: `key` is what each one names ("name" of a header, "field" of the body). */
+function checkCompares<Key extends string, Named>(value: unknown, fields: Fields, at: string, key: Key, named: (given: unknown) => Named | undefined, alarm: boolean): (Compare & Record<Key, Named>)[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > MAX_COMPARES) {
+    fields[at] = `Deve ser uma lista de até ${MAX_COMPARES} comparações, como [{"${key}": "…", "is": "equal", "value": "…"}].`;
+    return [];
+  }
+  return value.flatMap((entry: unknown, index) => {
+    const here = `${at}.${index}`;
+    if (!isObject(entry)) {
+      fields[here] = `Deve ser um objeto como {"${key}": "…", "is": "equal", "value": "…"}.`;
+      return [];
+    }
+    for (const name of Object.keys(entry)) if (![key, "is", "value"].includes(name)) fields[`${here}.${name}`] = "Campo desconhecido.";
+    const what = named(entry[key]);
+    if (what === undefined) fields[`${here}.${key}`] = key === "name" ? "Informe o nome do header, como etag." : "Informe o caminho do campo no JSON, com as partes separadas por ponto, como data.status ou items.0.name.";
+    return [{ ...checkCompare(entry, fields, `${here}.`, alarm), [key]: what } as Compare & Record<Key, Named>];
+  });
+}
+
+function checkExpect(value: unknown, fields: Fields, alarm: boolean): Expect {
+  const expect: Expect = { status: null, headers: [], body: [] };
+  if (!isObject(value)) {
+    fields["condition.expect"] = "Informe a resposta esperada, como {\"status\": {\"min\": 200, \"max\": 299}, \"body\": [{\"field\": \"state\", \"is\": \"equal\", \"value\": \"done\"}]}.";
+    return expect;
+  }
+  for (const key of Object.keys(value)) if (!["status", "headers", "body"].includes(key)) fields[`condition.expect.${key}`] = "Campo desconhecido.";
+
+  // One status is a range of one: 200 is {"min": 200, "max": 200}.
+  const status = value.status ?? null;
+  const range = isObject(status) ? status : { min: status, max: status };
+  if (status !== null) {
+    if (!whole(range.min, 100, 599) || !whole(range.max, 100, 599) || range.min > range.max || Object.keys(range).length !== 2) {
+      fields["condition.expect.status"] = "Informe um status de 100 a 599, ou uma faixa como {\"min\": 200, \"max\": 299}.";
+    } else expect.status = { min: range.min, max: range.max };
+  }
+  // A header's name is stored in small letters, which is how it is read.
+  expect.headers = checkCompares(value.headers, fields, "condition.expect.headers", "name", (name) => (typeof name === "string" && HEADER_NAME.test(name) ? name.toLowerCase() : undefined), alarm);
+  expect.body = checkCompares(value.body, fields, "condition.expect.body", "field", (field) => (field === undefined || field === null || field === "" ? null : isPath(field) ? field : undefined), alarm);
+  if (status === null && Array.isArray(value.headers ?? []) && Array.isArray(value.body ?? []) && expect.headers.length + expect.body.length === 0) {
+    fields["condition.expect"] = "Informe o que se espera da resposta: o status, algum header ou o corpo.";
+  }
+  return expect;
 }
 
 function checkCondition(value: unknown, fields: Fields): Condition | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) {
-    fields.condition = "Deve ser um objeto como {\"url\": \"https://…\", \"rules\": [{\"what\": \"status\", \"is\": \"equal\", \"value\": 200}]}.";
+    fields.condition = "Deve ser um objeto como {\"url\": \"https://…\", \"expect\": {\"status\": 200}}.";
     return null;
   }
   for (const key of Object.keys(value)) if (!CONDITION_FIELDS.includes(key)) fields[`condition.${key}`] = "Campo desconhecido.";
@@ -243,21 +282,11 @@ function checkCondition(value: unknown, fields: Fields): Condition | null {
   else if (body !== null && bytes(body) > MAX_BODY) fields["condition.body"] = "O corpo passa de 64 KB.";
   else if (body !== null && body !== "" && method === "GET") fields["condition.body"] = "Uma requisição GET não leva corpo.";
 
-  const match = value.match ?? "all";
-  if (match !== "all" && match !== "any") fields["condition.match"] = "Use all (todas as regras) ou any (qualquer uma).";
+  const on = value.on ?? "match";
+  if (on !== "match" && on !== "mismatch") fields["condition.on"] = "Use match (a resposta é a esperada) ou mismatch (não é, ou não veio).";
 
-  let rules: Rule[] = [];
-  if (!Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > MAX_RULES) {
-    fields["condition.rules"] = `Informe de 1 a ${MAX_RULES} regras, como [{"what": "status", "is": "equal", "value": 200}].`;
-  } else {
-    rules = value.rules.flatMap((entry: unknown, index) => {
-      if (isObject(entry)) return [checkRule(entry, fields, `condition.rules.${index}.`)];
-      fields[`condition.rules.${index}`] = "Deve ser um objeto como {\"what\": \"status\", \"is\": \"equal\", \"value\": 200}.";
-      return [];
-    });
-  }
-
-  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), match: match as Condition["match"], rules };
+  const expect = checkExpect(value.expect, fields, on === "mismatch");
+  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), on: on as Condition["on"], expect };
 }
 
 /**

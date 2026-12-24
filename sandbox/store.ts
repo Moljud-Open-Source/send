@@ -2,7 +2,7 @@ import type { Database, Databases } from "../deps/databases.ts";
 import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { sha256 } from "./ids.ts";
-import { MASK, type Condition, type Is, type Rule, type Spec } from "./validate.ts";
+import { MASK, type Spec } from "./validate.ts";
 
 // Where a send lives.
 //
@@ -44,7 +44,7 @@ export type State = {
   created_at: number;
   finished_at: number | null;
   last_status_code: number | null;
-  /** `changed` rules: the hash of the last value that counted, by the rule's `what`, to compare the next one with. Absent or null: none seen yet. */
+  /** `changed` comparisons: the hash of the last value that counted, by the piece compared ("body.sha", "header.etag"), to compare the next one with. Absent or null: none seen yet. */
   seen?: Record<string, string> | null;
   /** The run whose condition was already met, so a retry or a repeated ring does not ask again. */
   passed?: number | null;
@@ -139,39 +139,9 @@ export async function sendDb(ctx: Ctx, id: string): Promise<Database> {
   return ctx.databases.open(`send-${await sha256(id)}`, SEND_MIGRATIONS);
 }
 
-/**
- * A condition as it was written before its rules became `what`/`is`/`value`: one rule
- * in the condition itself (`when` and its fields), or several under `when` "all" or "any".
- */
-type OldRule = { when: string; status?: number | null; expect?: string | null; match?: string | null; path?: string | null; rules?: OldRule[] | null };
-const OLD_IS: Record<string, Is> = {
-  equals: "equal", not_equals: "not_equal", greater: "above", greater_or_equal: "at_least", less: "below", less_or_equal: "at_most", exists: "present", not_exists: "absent",
-};
-
-/** The same condition in today's rules. What it had seen and kept is dropped: the next answer starts over. */
-export function renewed(old: Condition & OldRule): Condition {
-  const rule = (one: OldRule): Rule => {
-    const what = one.path ? `body.${one.path}` : "body";
-    const is = (OLD_IS[one.match ?? "equals"] ?? one.match) as Is;
-    if (one.when === "status") return { what: "status", is, value: String(one.status ?? 200) };
-    if (one.when === "error") return { what: "answer", is: "absent", value: null };
-    return one.when === "change" ? { what, is: "changed", value: null } : { what, is, value: is === "present" || is === "absent" ? null : (one.expect ?? "") };
-  };
-  const group = old.when === "all" || old.when === "any";
-  return { url: old.url, method: old.method, headers: old.headers, body: old.body, match: old.when === "any" ? "any" : "all", rules: (group ? (old.rules ?? []) : [old]).map(rule) };
-}
-
 export async function loadState(db: Database): Promise<State | null> {
   const [row] = await db.query<{ data: string }>("SELECT data FROM send WHERE one = 1");
-  if (!row) return null;
-  const state = JSON.parse(row.data) as State;
-  const condition = state.spec.condition;
-  if (condition && "when" in condition) {
-    state.spec.condition = renewed(condition as Condition & OldRule);
-    state.seen = null;
-    state.values = null;
-  }
-  return state;
+  return row ? (JSON.parse(row.data) as State) : null;
 }
 
 /** The index row of a state, in the order of the columns after `id`. */
@@ -247,7 +217,8 @@ export function view(state: State) {
     retry: state.spec.retry,
     on_failure_url: state.spec.on_failure_url,
     comment: state.spec.comment ?? "",
-    condition: condition && { ...condition, headers: masked(condition.headers) },
+    // One written before a condition was the expected answer is not shown: the history says to register it again.
+    condition: condition?.expect ? { ...condition, headers: masked(condition.headers) } : null,
     status: state.status,
     next_run: seconds(state.next_run),
     run: state.run,

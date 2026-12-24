@@ -72,7 +72,7 @@ Unknown fields are refused, so a typo does not go by in silence.
 
 ### Condition
 
-A send with a `condition` asks another address first, and goes out only when the answer meets its rules. It is what chains sends to what happens elsewhere: call a build when a repository changes, send a message when a report is ready, start a step when the one before it answers "done", warn someone when a service stops answering.
+A send with a `condition` asks another address first, and goes out only when the answer is the one it expects. It is what chains sends to what happens elsewhere: call a build when a repository changes, send a message when a report is ready, start a step when the one before it answers "done", warn someone when a service stops answering.
 
 ```json
 {
@@ -83,10 +83,14 @@ A send with a `condition` asks another address first, and goes out only when the
   "condition": {
     "url": "https://api.example.com/repo/main",
     "headers": { "Authorization": "Bearer {{REPO_TOKEN}}" },
-    "rules": [
-      { "what": "body.sha", "is": "changed" },
-      { "what": "body.ci", "is": "equal", "value": "green" }
-    ]
+    "expect": {
+      "status": { "min": 200, "max": 299 },
+      "headers": [{ "name": "content-type", "is": "contains", "value": "json" }],
+      "body": [
+        { "field": "sha", "is": "changed" },
+        { "field": "ci", "is": "equal", "value": "green" }
+      ]
+    }
   }
 }
 ```
@@ -99,53 +103,65 @@ This one asks every 5 minutes for the last commit of `main`, and calls the build
 | `condition.method` | no | Default `GET` |
 | `condition.headers` | no | Same rules as `headers`. Credentials (`{{NAME}}`) work here and in the body |
 | `condition.body` | no | Text, up to 64 KB. Not with `GET` |
-| `condition.rules` | yes | From 1 to 10 rules, below |
-| `condition.match` | no | `all` (default): every rule must be met. `any`: one is enough |
+| `condition.expect` | yes | The expected answer, below |
+| `condition.on` | no | `match` (default): the send goes out when the answer is the expected one. `mismatch`: when it is not, or when there is no answer at all |
 
-#### A rule
+#### The expected answer
 
-A rule is a sentence about the answer: **what** of it, **is** how, compared with which **value**.
+`expect` describes the answer part by part. Only the parts given are checked, every part given must hold, and at least one must be given.
+
+| Part | Is |
+|---|---|
+| `expect.status` | The status, or the range it must be in: `200`, or `{"min": 200, "max": 299}`. From 100 to 599. Absent: any status. A redirect is not followed, so `301` can be expected |
+| `expect.headers` | Up to 10 comparisons of headers of the answer: `{"name": "etag", "is": …, "value": …}` |
+| `expect.body` | Up to 10 comparisons of the body: `{"field": "job.state", "is": …, "value": …}`. `field` is the path of a field of a JSON body, with the parts separated by dots (`data.status`, `items.0.name`); without it, the comparison is of the whole body, as text |
 
 ```json
-{ "what": "status", "is": "equal", "value": 200 }
-{ "what": "body.job.state", "is": "equal", "value": "done" }
-{ "what": "body.queue.pending", "is": "above", "value": 100 }
-{ "what": "body", "is": "contains", "value": "ready" }
-{ "what": "header.etag", "is": "changed" }
-{ "what": "answer", "is": "absent" }
+{ "status": 200 }
+{ "status": { "min": 200, "max": 299 }, "body": [{ "field": "job.state", "is": "equal", "value": "done" }] }
+{ "body": [{ "field": "queue.pending", "is": "above", "value": 100 }] }
+{ "body": [{ "is": "contains", "value": "ready" }] }
+{ "headers": [{ "name": "etag", "is": "changed" }] }
 ```
 
-| `what` | Is |
-|---|---|
-| `status` | The status of the answer. A redirect is not followed, so `301` can be waited for |
-| `body` | The whole body, as text |
-| `body.` and a path | One field of a JSON body, with the parts separated by dots: `body.data.status`, `body.items.0.name`. A text goes as it is; any other value, as its JSON (`12`, `true`, `{"a":1}`) |
-| `header.` and a name | One header of the answer: `header.etag`, `header.last-modified` |
-| `answer` | The answer itself: `present` when one came, `absent` when none did (network error, timeout). An answer with an error status is an answer |
-
-| `is` | The rule is met when what it looks at |
+| `is` | Holds when the header, the body or the field |
 |---|---|
 | `equal`, `not_equal` | Is `value`, or is not. Spaces and line breaks at both ends do not count, and two numbers are compared as numbers (`10` is `10.0`) |
 | `contains`, `not_contains` | Has `value` inside it, or does not |
 | `starts_with`, `ends_with` | Starts or ends with `value` |
 | `above`, `at_least`, `below`, `at_most` | Is a number greater than, at least, less than or at most the number in `value` |
-| `present`, `absent` | Is there, or is not: the field exists in the JSON (whatever its value, `null` included), the header came, the body is not empty. No `value`. Not for `status` |
-| `changed` | Is different from the last time it counted. The first answer only sets what to compare with. No `value` |
+| `present`, `absent` | Is there, or is not: the header came, the field exists in the JSON (whatever its value, `null` included), the body is not empty. No `value` |
+| `changed` | Is different from the last time it counted. The first answer only sets what to compare with. No `value`. Not with `on` `mismatch` |
 
 - `value` is a text or a number, and is required except with `present`, `absent` and `changed`.
-- A piece that cannot be read is a rule not met: a body that is not JSON, a field or a header that is not there (which is what `absent` asks for), a text where a number is compared.
-- `changed` looks only at 2xx answers, so an address that is down for a while does not look like a change, twice. On `status` it looks at every answer.
-- With several rules, a change held back by another rule is not lost: it is still a change at the next run. In the example above, the commit that arrives while the tests run goes out when they pass. What `changed` compares with is the value the send last went out for.
+- A field that is a text is compared as it is; any other value, as its JSON (`12`, `true`, `{"a":1}`).
+- What cannot be read does not hold: a body that is not JSON, a field or a header that is not there (which is what `absent` asks for), a text where a number is compared.
+- `changed` looks only at 2xx answers, so an address that is down for a while does not look like a change, twice.
+- A change held back by another part is not lost: it is still a change at the next run. In the example above, the commit that arrives while the tests run goes out when they pass. What `changed` compares with is the value the send last went out for.
 
-`match` `any` makes one rule enough. This condition is met when the address is down, and with a recurrence the send is the alert:
+#### An alert: `on` `mismatch`
+
+With `"on": "mismatch"` the send goes out when the answer is **not** the expected one: another status, a header or a body that does not compare, or no answer at all (network error, timeout). Describe the healthy answer, and the send is the alert:
 
 ```json
-{ "url": "https://app.example.com/health", "match": "any", "rules": [{ "what": "answer", "is": "absent" }, { "what": "status", "is": "at_least", "value": 500 }] }
+{
+  "id": "app-is-down",
+  "url": "https://chat.example.com/alerts",
+  "body": "{\"text\":\"health answered {{condition.status}}\"}",
+  "recurrence": { "every": 1, "unit": "minutes" },
+  "condition": {
+    "url": "https://app.example.com/health",
+    "on": "mismatch",
+    "expect": { "status": { "min": 200, "max": 299 }, "body": [{ "field": "status", "is": "equal", "value": "ok" }] }
+  }
+}
 ```
+
+It goes out at every run in which the answer is not the expected one, so the recurrence is how often the alert repeats.
 
 #### Handing the answer to the delivery
 
-The send's `body` and its headers' values can carry pieces of the answer, by the names the rules use, after `condition.`:
+The send's `body` and its headers' values can carry pieces of the answer:
 
 | In the send | Becomes |
 |---|---|
@@ -154,7 +170,7 @@ The send's `body` and its headers' values can carry pieces of the answer, by the
 | `{{condition.body.data.id}}` | One field of a JSON body |
 | `{{condition.header.etag}}` | One header of the answer |
 
-It is how one step gives its result to the next: the build receives the commit that changed, the message carries the state that was waited for. The pieces do not have to be the ones the rules look at.
+It is how one step gives its result to the next: the build receives the commit that changed, the message carries the state that was waited for. The pieces do not have to be the ones `expect` looks at.
 
 - A piece that cannot be read (the body is not JSON, the field or the header is not there, there was no answer) goes as nothing.
 - Only the first 8192 characters of each go, and 65536 of all together. In a header, line breaks become spaces.
@@ -166,10 +182,10 @@ It is how one step gives its result to the next: the build receives the commit t
 - The condition is asked **once per run**, before the first attempt. Retries are of the delivery and do not ask again.
 - A run whose condition is not met makes no request to the destination. It is kept in the history with `skipped: true` and does **not** count for `recurrence.max_runs`: `{"every": 1, "unit": "minutes", "max_runs": 1}` with a condition means "ask every minute, go out the first time it is met, then finish". Use `recurrence.end_time` to stop asking.
 - A send that does not repeat asks once: if the condition is not met, it ends as `concluido` without going out. To wait for something, use a recurrence.
-- When the address does not answer, only `answer` `absent` is met. A missing credential is a condition not met, whatever the rules. The check is not retried and `on_failure_url` is not called: the next run asks again.
+- An address that does not answer is not the expected answer: with `match` the run is held back, with `mismatch` it goes out. A missing credential holds the run back either way, since nothing was asked. The check is not retried and `on_failure_url` is not called: the next run asks again.
 - If the delivery uses up its attempts, a change it went out for is not delivered again.
 - The check has the send's `timeout`, carries `X-Edge-Send-Id` and `X-Edge-Send-Run`, and reads up to 1 MB of the answer.
-- The history says what decided, in Portuguese: `Regra 2 de 2 não atendida: O campo ci não é igual a green.`
+- The history says what came of it, in Portuguese: `A resposta é a esperada.`, or the first part that was not: `O status (503) não está entre 200 e 299.`
 - Editing a send's condition forgets what `changed` had seen: the next answer sets what to compare with again.
 
 ### States

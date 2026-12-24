@@ -8,26 +8,16 @@ import { $, h, api, fill, icon, problem, toast } from "./ui.js";
 const STATES = { agendado: ["Agendado", ""], executando: ["Executando", "warn"], concluido: ["Concluído", "ok"], falho: ["Falhou", "bad"], pausado: ["Pausado", "warn"] };
 const UNITS = { minutes: ["minuto", "minutos"], hours: ["hora", "horas"], days: ["dia", "dias"], weeks: ["semana", "semanas"] };
 const MASK = "********"; // what the API shows instead of a header's value; sent back, it keeps the value
-// A rule of a condition reads as a sentence: what of the answer, how it compares, with which value.
-/** What a rule can look at. A field and a header also take a name: "body.data.status", "header.etag". */
-const WHATS = { status: "O status", body: "O corpo inteiro", field: "Um campo do JSON", header: "Um header", answer: "A resposta" };
+/** How a header or the body of the expected answer compares with a value. */
 const IS = {
   equal: "é igual a", not_equal: "é diferente de", contains: "contém", not_contains: "não contém", starts_with: "começa com", ends_with: "termina com",
   above: "é maior que", at_least: "é maior ou igual a", below: "é menor que", at_most: "é menor ou igual a",
   present: "existe", absent: "não existe", changed: "mudou desde a última vez",
 };
-/** These compare with nothing: the rule has no value. */
+/** These compare with nothing: there is no value. */
 const ALONE = ["present", "absent", "changed"];
-/** The comparisons each kind takes, and the ones that read differently for it. */
-const isFor = (kind) => {
-  if (kind === "answer") return { present: "veio", absent: "não veio (erro de rede ou tempo esgotado)" };
-  if (kind === "status") return Object.fromEntries(Object.entries(IS).filter(([is]) => is !== "present" && is !== "absent"));
-  return kind === "body" ? { ...IS, present: "não está vazio", absent: "está vazio" } : IS;
-};
-/** `what` as the form shows it: the kind, and the name of the field or of the header. */
-const split = (what = "status") => (what.startsWith("body.") ? ["field", what.slice(5)] : what.startsWith("header.") ? ["header", what.slice(7)] : [what, ""]);
-const MATCH = { all: "Todas as regras forem atendidas", any: "Qualquer uma das regras for atendida" };
-const MAX_RULES = 10;
+const ON = { match: "A resposta for a esperada", mismatch: "A resposta não for a esperada, ou não vier (alerta)" };
+const MAX_COMPARES = 10;
 const PAGE = 50;
 
 let me = null;
@@ -56,19 +46,18 @@ function every(recurrence) {
   return recurrence.every === 1 ? `A cada ${one}` : `A cada ${recurrence.every} ${many}`;
 }
 
-/** One rule, as a sentence. */
-function ruleWords(rule) {
-  const [kind, name] = split(rule.what);
-  const subject = kind === "field" ? ["o campo ", code(name)] : kind === "header" ? ["o header ", code(name)] : { status: "o status", body: "o corpo", answer: "a resposta" }[kind] ?? rule.what;
-  return [subject, " ", isFor(kind)[rule.is] ?? rule.is, rule.value !== null && [" ", code(rule.value)]];
-}
-
-/** The rules of a condition, in words: one, or several and how many of them must be met. */
-function rule(condition) {
-  if (condition.rules.length === 1) return ["Dispara quando ", ruleWords(condition.rules[0])];
+/** The answer a condition expects, part by part, in words. */
+function expected(condition) {
+  const { status, headers, body } = condition.expect;
+  const how = (one) => [" ", IS[one.is] ?? one.is, one.value !== null && [" ", code(one.value)]];
+  const parts = [
+    status && (status.min === status.max ? ["o status é ", code(String(status.min))] : ["o status está entre ", code(String(status.min)), " e ", code(String(status.max))]),
+    ...headers.map((one) => ["o header ", code(one.name), how(one)]),
+    ...body.map((one) => [one.field === null ? "o corpo" : ["o campo ", code(one.field)], how(one)]),
+  ].filter(Boolean);
   return [
-    condition.match === "any" ? "Dispara quando qualquer uma das regras é atendida:" : "Dispara quando todas as regras são atendidas:",
-    h("ul", { class: "rules" }, condition.rules.map((one) => h("li", null, ruleWords(one)))),
+    condition.on === "mismatch" ? "Dispara quando a resposta não é esta, ou não vem:" : "Dispara quando a resposta é esta:",
+    h("ul", { class: "rules" }, parts.map((part) => h("li", null, part))),
   ];
 }
 
@@ -279,95 +268,101 @@ function drawForm(send) {
   const cHeaders = headerList(before?.headers);
   const cBody = h("textarea", { class: "codearea", rows: 3, spellcheck: false }, before?.body ?? "");
 
-  /** One rule, in a row that reads as its sentence: what, (which field or header), how, (which value). */
-  const ruleEditor = (stored) => {
-    const [kind, name] = split(stored?.what);
-    const rWhat = h("select", { ariaLabel: "O que olhar na resposta" }, Object.entries(WHATS).map(([value, text]) => opt(value, text, kind)));
-    const rName = input({ type: "text", value: name, spellcheck: false, autocomplete: "off" });
-    const rIs = h("select", { ariaLabel: "Comparação" });
-    const rValue = input({ type: "text", value: stored?.value ?? "", ariaLabel: "Valor", spellcheck: false, autocomplete: "off" });
-    const remove = h("button", { class: "icon-btn", type: "button", ariaLabel: "Remover regra", title: "Remover regra" }, icon("x"));
-    const errors = ["what", "is", "value"].map((field) => [h("p", { class: "err" }), field]);
-    const box = h("div", { class: "rule" }, h("div", { class: "rule-row" }, rWhat, rName, rIs, rValue, remove), errors.map(([slot]) => slot));
-    // The comparisons follow what is looked at: an answer only comes or not, a status always exists.
-    let listed = null;
-    const sync = () => {
-      if (rWhat.value !== listed) {
-        const options = isFor(rWhat.value);
-        const current = listed === null ? stored?.is : rIs.value;
-        rIs.replaceChildren(...Object.entries(options).map(([value, text]) => opt(value, text, current in options ? current : Object.keys(options)[0])));
-        listed = rWhat.value;
-      }
-      rName.hidden = rWhat.value !== "field" && rWhat.value !== "header";
-      rName.placeholder = rWhat.value === "header" ? "etag" : "data.status";
-      rName.ariaLabel = rWhat.value === "header" ? "Nome do header" : "Caminho do campo no JSON";
-      rValue.hidden = ALONE.includes(rIs.value);
-      rValue.placeholder = rWhat.value === "status" ? "200" : "pronto";
+  /**
+   * The comparisons of one part of the expected answer ("headers" or "body"), one per row: which header
+   * or field, how it compares, with which value. `key` is what a row names: "name" or "field".
+   */
+  const compareList = (part, key, stored, naming) => {
+    const rows = h("div", { class: "stack" });
+    const button = h("button", { class: "btn sm", type: "button", onclick: () => add() }, icon("plus"), naming.add);
+    let list = [];
+    const sync = () => (button.hidden = list.length >= MAX_COMPARES);
+    function add(one = null) {
+      const rName = input({ type: "text", value: one?.[key] ?? "", placeholder: naming.placeholder, ariaLabel: naming.label, spellcheck: false, autocomplete: "off" });
+      const rIs = h("select", { ariaLabel: "Comparação" }, Object.entries(IS).map(([value, text]) => opt(value, text, one?.is ?? "equal")));
+      const rValue = input({ type: "text", value: one?.value ?? "", placeholder: "valor", ariaLabel: "Valor", spellcheck: false, autocomplete: "off" });
+      const remove = h("button", { class: "icon-btn", type: "button", ariaLabel: "Remover comparação", title: "Remover" }, icon("x"));
+      const errors = [key, "is", "value"].map((field) => [h("p", { class: "err" }), field]);
+      const box = h("div", null, h("div", { class: "rule-row" }, rName, rIs, rValue, remove), errors.map(([slot]) => slot));
+      const row = {
+        box,
+        read: () => ({ [key]: rName.value.trim() === "" && key === "field" ? null : rName.value.trim(), is: rIs.value, ...(rValue.hidden ? {} : { value: rValue.value }) }),
+        // The server names a wrong field by the place of its comparison: "condition.expect.body.1.value".
+        place: (index) => errors.forEach(([slot, field]) => (slot.dataset.err = `condition.expect.${part}.${index}.${field}`)),
+      };
+      const syncRow = () => (rValue.hidden = ALONE.includes(rIs.value));
+      rIs.addEventListener("change", syncRow);
+      syncRow();
+      remove.addEventListener("click", () => {
+        list = list.filter((other) => other !== row);
+        box.remove();
+        sync();
+      });
+      list.push(row);
+      rows.append(box);
+      sync();
+    }
+    for (const one of stored ?? []) add(one);
+    const read = () => {
+      list.forEach((row, index) => row.place(index));
+      return list.map((row) => row.read());
     };
-    rWhat.addEventListener("change", sync);
-    rIs.addEventListener("change", sync);
-    sync();
-    const read = () => ({
-      what: rName.hidden ? rWhat.value : `${rWhat.value === "field" ? "body" : "header"}.${rName.value.trim()}`,
-      is: rIs.value,
-      ...(rValue.hidden ? {} : { value: rValue.value }),
-    });
-    /** The server names a wrong field by the place of its rule: "condition.rules.1.value". */
-    const place = (index) => errors.forEach(([slot, field]) => (slot.dataset.err = `condition.rules.${index}.${field}`));
-    return { box, remove, read, place };
+    return { rows, button, read };
   };
 
-  const cMatch = h("select", null, Object.entries(MATCH).map(([value, text]) => opt(value, text, before?.match ?? "all")));
-  const matchBox = fld("Disparar quando", cMatch, { key: "condition.match" });
-  const rulesBox = h("div", { class: "stack" });
-  const addButton = h("button", { class: "btn sm", type: "button", onclick: () => addRule() }, icon("plus"), "Adicionar regra");
-  let editors = [];
-  const syncRules = () => {
-    matchBox.hidden = editors.length < 2;
-    addButton.hidden = editors.length >= MAX_RULES;
-    for (const editor of editors) editor.remove.hidden = editors.length < 2;
-  };
-  function addRule(stored = null) {
-    const editor = ruleEditor(stored);
-    editor.remove.addEventListener("click", () => {
-      editors = editors.filter((other) => other !== editor);
-      editor.box.remove();
-      syncRules();
-    });
-    editors.push(editor);
-    rulesBox.append(editor.box);
-    syncRules();
-  }
-  for (const stored of before?.rules ?? [null]) addRule(stored);
+  const cOn = h("select", null, Object.entries(ON).map(([value, text]) => opt(value, text, before?.on ?? "match")));
+  const cMin = number(before?.expect.status?.min, 100, 599);
+  const cMax = number(before?.expect.status && before.expect.status.max !== before.expect.status.min ? before.expect.status.max : null, 100, 599);
+  cMin.placeholder = "200";
+  cMax.placeholder = "299";
+  cMin.ariaLabel = "Status, ou o menor da faixa";
+  cMax.ariaLabel = "O maior status da faixa";
+  const eHeaders = compareList("headers", "name", before?.expect.headers, { add: "Adicionar header", placeholder: "etag", label: "Nome do header" });
+  const eBody = compareList("body", "field", before?.expect.body, { add: "Adicionar comparação", placeholder: "campo (vazio: o corpo todo)", label: "Campo do JSON" });
 
   const conditionBox = h("div", { class: "stack" },
+    h("p", { class: "sub" }, "A consulta"),
     h("div", { class: "row2" },
       fld("Método da consulta", cMethod, { key: "condition.method" }),
-      matchBox),
+      fld("Disparar quando", cOn, { key: "condition.on" })),
     fld("Endereço a consultar", cUrl, { key: "condition.url", help: "Apenas https:// em endereço público. O tempo limite é o mesmo do disparo." }),
-    h("div", { class: "fld" },
-      h("span", { class: "lbl" }, "Regras"),
-      rulesBox,
-      addButton,
-      h("p", { class: "help" }, "Cada regra é uma frase sobre a resposta da consulta: o status é igual a 200; o campo ", code("job.state"), " é igual a ", code("done"), "; o header ", code("etag"), " mudou desde a última vez; a resposta não veio."),
-      h("p", { class: "help" }, "Um campo do JSON é dito pelo caminho, com as partes separadas por ponto: ", code("data.status"), ", ", code("items.0.name"), ". “Mudou” guarda o primeiro valor e passa a valer quando ele for outro: use com um disparo recorrente."),
-      h("p", { class: "err", data: { err: "condition.rules" } })),
     h("div", { class: "fld" },
       h("span", { class: "lbl" }, "Headers da consulta"),
       cHeaders.rows,
       cHeaders.button,
       h("p", { class: "help" }, "Aceitam credenciais, como ", code("Bearer {{NOME}}"), "."),
       h("p", { class: "err", data: { err: "condition.headers" } })),
-    fld("Corpo da consulta (opcional)", cBody, { key: "condition.body", help: "Não se usa com GET." }));
+    fld("Corpo da consulta (opcional)", cBody, { key: "condition.body", help: "Não se usa com GET." }),
+    h("p", { class: "sub" }, "A resposta esperada"),
+    h("p", { class: "help" }, "Descreva a resposta, parte por parte. Só o que for preenchido é conferido, e tudo o que for preenchido precisa valer."),
+    h("p", { class: "err", data: { err: "condition.expect" } }),
+    h("div", { class: "fld" },
+      h("span", { class: "lbl" }, "Status"),
+      h("div", { class: "rule-row" }, cMin, h("span", { class: "sub2" }, "até"), cMax),
+      h("p", { class: "help" }, "Um status só (200), ou uma faixa (200 até 299). Em branco, qualquer status serve. Um redirecionamento não é seguido: 301 e 302 chegam como estão."),
+      h("p", { class: "err", data: { err: "condition.expect.status" } })),
+    h("div", { class: "fld" },
+      h("span", { class: "lbl" }, "Headers da resposta"),
+      eHeaders.rows,
+      eHeaders.button,
+      h("p", { class: "err", data: { err: "condition.expect.headers" } })),
+    h("div", { class: "fld" },
+      h("span", { class: "lbl" }, "Corpo da resposta"),
+      eBody.rows,
+      eBody.button,
+      h("p", { class: "help" }, "Compare o corpo inteiro, ou um campo de um corpo em JSON, dito pelo caminho com as partes separadas por ponto: ", code("data.status"), ", ", code("items.0.name"), "."),
+      h("p", { class: "help" }, "“Mudou desde a última vez” guarda o primeiro valor e passa a valer quando ele for outro: use com um disparo recorrente."),
+      h("p", { class: "err", data: { err: "condition.expect.body" } })));
   const syncCondition = () => (conditionBox.hidden = !conditional.checked);
   conditional.addEventListener("change", syncCondition);
   syncCondition();
   const readCondition = () => {
     if (!conditional.checked) return null;
-    editors.forEach((editor, index) => editor.place(index));
+    // One status is a range of one; none is any status.
+    const [min, max] = [whole(cMin), whole(cMax)];
     return {
-      url: cUrl.value.trim(), method: cMethod.value, headers: cHeaders.read(), body: cBody.value === "" ? null : cBody.value,
-      match: cMatch.value, rules: editors.map((editor) => editor.read()),
+      url: cUrl.value.trim(), method: cMethod.value, headers: cHeaders.read(), body: cBody.value === "" ? null : cBody.value, on: cOn.value,
+      expect: { status: min === null && max === null ? null : { min: min ?? max, max: max ?? min }, headers: eHeaders.read(), body: eBody.read() },
     };
   };
 
@@ -438,11 +433,11 @@ function drawForm(send) {
       h("p", { class: "err", data: { err: "recurrence" } })),
     h("section", { class: "panel" },
       h("h3", null, "Condição (opcional)"),
-      h("p", { class: "help" }, "Antes de cada execução, o sistema consulta outro endereço e só dispara se a resposta atender à regra. Serve para encadear: disparar quando um repositório mudar, quando um serviço ficar pronto, quando outro sistema responder algo."),
+      h("p", { class: "help" }, "Antes de cada execução, o sistema consulta outro endereço e só dispara se a resposta for a esperada (ou, para um alerta, se não for). Serve para encadear: disparar quando um repositório mudar, quando um serviço ficar pronto, quando outro sistema responder algo."),
       h("label", { class: "check" }, conditional, "Só disparar se uma condição for atendida"),
       conditionBox,
       h("p", { class: "help" }, "Uma execução em que a condição não é atendida não faz a requisição, aparece no histórico como “Não disparou” e não conta no máximo de execuções. Um disparo único consulta uma vez só."),
-      h("p", { class: "help" }, "Para repassar ao destino o que a consulta respondeu, escreva no corpo ou em um header do disparo o mesmo nome que as regras usam: ", code("{{condition.status}}"), ", ", code("{{condition.body}}"), " (o corpo inteiro), ", code("{{condition.body.data.id}}"), " (um campo do JSON) ou ", code("{{condition.header.etag}}"), "."),
+      h("p", { class: "help" }, "Para repassar ao destino o que a consulta respondeu, escreva no corpo ou em um header do disparo: ", code("{{condition.status}}"), ", ", code("{{condition.body}}"), " (o corpo inteiro), ", code("{{condition.body.data.id}}"), " (um campo do JSON) ou ", code("{{condition.header.etag}}"), "."),
       h("p", { class: "err", data: { err: "condition" } })),
     h("section", { class: "panel" },
       h("h3", null, "Se falhar"),
@@ -524,7 +519,7 @@ async function drawSend(id, editing) {
           h("h3", null, "Condição"),
           h("dl", { class: "kv" },
             item("Consulta", pill(condition.method, "code"), " ", condition.url),
-            item("Regra", rule(condition)),
+            item("Resposta", expected(condition)),
             Object.keys(condition.headers).length > 0 && item("Headers", Object.keys(condition.headers).map((name) => h("div", { class: "mono" }, `${name}: ${MASK}`)))),
           condition.body !== null && [h("p", { class: "sub" }, "Corpo da consulta"), h("pre", { class: "code" }, condition.body)]]),
       h("section", { class: "panel" },
