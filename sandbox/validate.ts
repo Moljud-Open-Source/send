@@ -26,32 +26,51 @@ export type Spec = {
 };
 
 /**
- * A request made before each run, and what its answer must be for the send to go out:
- * - `change`: a 2xx answer different from the last 2xx one seen (the first one only sets what to compare with);
- * - `status`: the answer has the status `status`;
- * - `body`: the body of a 2xx answer compares with `expect` the way `match` says.
- *
- * `path` narrows `change` and `body` to one field of a JSON answer ("data.status",
- * "items.0.name"), so what else the answer carries does not matter.
+ * A request made before each run, and what its answer must be for the send to go out.
+ * The rule is either one, written in the condition itself (`when` and its fields), or
+ * several in `rules`, with `when` saying how many must be met: `all` or `any`.
  */
-export type Condition = {
+export type Condition = Rule & {
   url: string;
   method: Method;
   headers: Record<string, string>;
   body: string | null;
   when: When;
+  /** Only with `when` "all" or "any": the rules to combine. Null or absent (stored before it existed): the rule is the condition's own fields. */
+  rules?: Rule[] | null;
+};
+
+/**
+ * One thing asked of the answer:
+ * - `change`: a 2xx answer different from the last one that counted (the first one only sets what to compare with);
+ * - `status`: the status compares with `status` the way `match` says (null: is it);
+ * - `body`: the body of a 2xx answer compares with `expect` the way `match` says;
+ * - `error`: there was no answer at all (network error, timeout).
+ *
+ * `path` narrows `change` and `body` to one field of a JSON answer ("data.status",
+ * "items.0.name"), so what else the answer carries does not matter.
+ */
+export type Rule = {
+  when: When;
   /** Only with `when` "status". */
   status: number | null;
-  /** Only with `when` "body". */
+  /** Only with `when` "body", and not with the matches `exists` and `not_exists`. */
   expect: string | null;
+  /** With `when` "body" (default `equals`) or "status" (null: `equals`). */
   match: Match | null;
   /** Only with `when` "change" or "body": the field of the JSON answer to look at. Null or absent (stored before it existed): the whole body. */
   path?: string | null;
 };
-export const MATCHES = ["equals", "not_equals", "contains", "not_contains", "greater", "less"] as const;
+export const MATCHES = ["equals", "not_equals", "contains", "not_contains", "starts_with", "ends_with", "greater", "greater_or_equal", "less", "less_or_equal", "exists", "not_exists"] as const;
 export type Match = (typeof MATCHES)[number];
-export const WHENS = ["change", "status", "body"] as const;
+/** The matches that compare numbers. They are also the ones a `status` rule takes, with `equals` and `not_equals`. */
+export const NUMERIC: readonly Match[] = ["greater", "greater_or_equal", "less", "less_or_equal"];
+const STATUS_MATCHES: readonly Match[] = ["equals", "not_equals", ...NUMERIC];
+/** What one rule may be, and the two ways of combining several. */
+export const RULE_WHENS = ["change", "status", "body", "error"] as const;
+export const WHENS = [...RULE_WHENS, "all", "any"] as const;
 export type When = (typeof WHENS)[number];
+export const MAX_RULES = 10;
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 export type Method = (typeof METHODS)[number];
@@ -70,7 +89,8 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
 /** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
 const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
 const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
-const CONDITION_FIELDS = ["url", "method", "headers", "body", "when", "status", "expect", "match", "path"];
+const RULE_FIELDS = ["when", "status", "expect", "match", "path"];
+const CONDITION_FIELDS = ["url", "method", "headers", "body", ...RULE_FIELDS, "rules"];
 
 /** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
 export const MASK = "********";
@@ -167,6 +187,56 @@ function checkRetry(value: unknown, fields: Fields): Retry {
   return { max_trys: trys as number, delay: delay as number, backoff: backoff as Retry["backoff"] };
 }
 
+/**
+ * One rule, read from `value`: the condition itself, or an entry of its `rules`.
+ * `at` is where its fields are, for the messages ("condition." or "condition.rules.0.").
+ * Each kind of rule has its own fields; one that belongs to another kind is a mistake, not something to ignore.
+ */
+function checkRule(value: Record<string, unknown>, fields: Fields, at: string, whens: readonly string[]): Rule {
+  const when = value.when;
+  if (!whens.includes(when as string)) fields[`${at}when`] = `Use ${whens.join(", ")}.`;
+  const given = (key: string) => value[key] !== undefined && value[key] !== null && !(key === "path" && value[key] === "");
+  const only = (key: string, where: string) => {
+    if (given(key)) fields[`${at}${key}`] = when === "all" || when === "any" ? "Com when = all ou any, fica dentro de cada regra de rules." : `Só se usa com when = ${where}.`;
+  };
+
+  let status: number | null = null;
+  let expect: string | null = null;
+  let match: Match | null = null;
+  let path: string | null = null;
+  if (when === "change" || when === "body") {
+    path = given("path") ? (value.path as string) : null;
+    if (path !== null && (typeof path !== "string" || path.length > 200 || path.split(".").some((part) => part.trim() === ""))) {
+      fields[`${at}path`] = "Informe o caminho do campo no JSON, com as partes separadas por ponto, como data.status ou items.0.name.";
+    }
+  } else only("path", "change ou body");
+
+  if (when === "status") {
+    status = (value.status ?? 200) as number;
+    if (!whole(status, 100, 599)) fields[`${at}status`] = "Informe um status HTTP, de 100 a 599.";
+    match = (value.match ?? null) as Match | null;
+    if (match !== null && !STATUS_MATCHES.includes(match)) fields[`${at}match`] = `Com when = status, use ${STATUS_MATCHES.join(", ")}.`;
+  } else only("status", "status");
+
+  if (when === "body") {
+    match = (value.match ?? "equals") as Match;
+    if (!(MATCHES as readonly unknown[]).includes(match)) fields[`${at}match`] = `Use ${MATCHES.join(", ")}.`;
+    if (match === "exists" || match === "not_exists") {
+      if (given("expect")) fields[`${at}expect`] = "Com exists ou not_exists não há texto esperado.";
+      if (path === null) fields[`${at}path`] = "Com exists ou not_exists, informe o campo do JSON.";
+    } else {
+      expect = value.expect as string;
+      if (typeof expect !== "string" || expect.trim() === "") fields[`${at}expect`] = "Informe o texto esperado na resposta.";
+      else if (bytes(expect) > MAX_BODY) fields[`${at}expect`] = "O texto esperado passa de 64 KB.";
+      else if (NUMERIC.includes(match) && !Number.isFinite(Number(expect))) fields[`${at}expect`] = "Para comparar números (greater, less e os dois _or_equal), informe um número.";
+    }
+  } else {
+    only("expect", "body");
+    if (when !== "status") only("match", "body ou status");
+  }
+  return { when: when as When, status, expect, match, path };
+}
+
 function checkCondition(value: unknown, fields: Fields): Condition | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) {
@@ -189,38 +259,27 @@ function checkCondition(value: unknown, fields: Fields): Condition | null {
   else if (body !== null && bytes(body) > MAX_BODY) fields["condition.body"] = "O corpo passa de 64 KB.";
   else if (body !== null && body !== "" && method === "GET") fields["condition.body"] = "Uma requisição GET não leva corpo.";
 
-  const when = value.when;
-  if (!(WHENS as readonly unknown[]).includes(when)) fields["condition.when"] = `Use ${WHENS.join(", ")}.`;
+  const rule = checkRule(value, fields, "condition.", WHENS);
 
-  // Each rule has its own fields; one that belongs to another rule is a mistake, not something to ignore.
-  const given = (key: string) => value[key] !== undefined && value[key] !== null;
-  let status: number | null = null;
-  if (when === "status") {
-    status = (value.status ?? 200) as number;
-    if (!whole(status, 100, 599)) fields["condition.status"] = "Informe um status HTTP, de 100 a 599.";
-  } else if (given("status")) fields["condition.status"] = "Só se usa com when = status.";
-
-  let expect: string | null = null;
-  let match: Condition["match"] = null;
-  if (when === "body") {
-    expect = value.expect as string;
-    match = (value.match ?? "equals") as Match;
-    if (typeof expect !== "string" || expect.trim() === "") fields["condition.expect"] = "Informe o texto esperado na resposta.";
-    else if (bytes(expect) > MAX_BODY) fields["condition.expect"] = "O texto esperado passa de 64 KB.";
-    else if ((match === "greater" || match === "less") && !Number.isFinite(Number(expect))) fields["condition.expect"] = "Com greater ou less, informe um número.";
-    if (!(MATCHES as readonly unknown[]).includes(match)) fields["condition.match"] = `Use ${MATCHES.join(", ")}.`;
+  let rules: Rule[] | null = null;
+  const listed = value.rules ?? null;
+  if (rule.when !== "all" && rule.when !== "any") {
+    if (listed !== null) fields["condition.rules"] = "Só se usa com when = all ou any.";
+  } else if (!Array.isArray(listed) || listed.length < 1 || listed.length > MAX_RULES) {
+    fields["condition.rules"] = `Informe de 1 a ${MAX_RULES} regras, como [{"when": "status"}, {"when": "body", "path": "state", "expect": "done"}].`;
   } else {
-    if (given("expect")) fields["condition.expect"] = "Só se usa com when = body.";
-    if (given("match")) fields["condition.match"] = "Só se usa com when = body.";
+    rules = listed.map((entry: unknown, index) => {
+      const at = `condition.rules.${index}.`;
+      if (!isObject(entry)) {
+        fields[`condition.rules.${index}`] = "Deve ser um objeto como {\"when\": \"status\", \"status\": 200}.";
+        return rule;
+      }
+      for (const key of Object.keys(entry)) if (!RULE_FIELDS.includes(key)) fields[`${at}${key}`] = "Campo desconhecido.";
+      return checkRule(entry, fields, at, RULE_WHENS);
+    });
   }
 
-  const path = value.path === "" ? null : (value.path ?? null);
-  if (path !== null && when === "status") fields["condition.path"] = "Só se usa com when = change ou body.";
-  else if (path !== null && (typeof path !== "string" || path.length > 200 || path.split(".").some((part) => part.trim() === ""))) {
-    fields["condition.path"] = "Informe o caminho do campo no JSON, com as partes separadas por ponto, como data.status ou items.0.name.";
-  }
-
-  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), when: when as When, status, expect, match, path: path as string | null };
+  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), ...rule, rules };
 }
 
 /**

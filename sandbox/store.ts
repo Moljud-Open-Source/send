@@ -44,11 +44,16 @@ export type State = {
   created_at: number;
   finished_at: number | null;
   last_status_code: number | null;
-  /** `change` condition: the hash of the last answer seen, to compare the next one with. Absent or null: none seen yet. */
-  seen?: string | null;
+  /**
+   * `change` rules: the hash of the last answer that counted, by the field looked at ("" is the whole body),
+   * to compare the next one with. Absent or null: none seen yet. A text: the one hash kept before there were several rules.
+   */
+  seen?: Record<string, string> | string | null;
   /** The run whose condition was already met, so a retry or a repeated ring does not ask again. */
   passed?: number | null;
-  /** What the condition of the `passed` run answered: what `{{condition}}` becomes in its delivery and in its retries. */
+  /** What the condition of the `passed` run answered: what each `{{condition…}}` becomes in its delivery and in its retries, by what is between the braces. */
+  values?: Record<string, string> | null;
+  /** The same, as kept before `values` existed: only `{{condition}}`. */
   value?: string | null;
   /** Grows with every change made through the API, so a delivery in flight notices it. */
   rev: number;

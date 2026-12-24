@@ -72,7 +72,7 @@ Unknown fields are refused, so a typo does not go by in silence.
 
 ### Condition
 
-A send with a `condition` asks another address first, and goes out only when the answer meets the rule. It is what chains sends to what happens elsewhere: call a build when a repository changes, send a message when a report is ready, start a step when the one before it answers "done".
+A send with a `condition` asks another address first, and goes out only when the answer meets the rule. It is what chains sends to what happens elsewhere: call a build when a repository changes, send a message when a report is ready, start a step when the one before it answers "done", warn someone when a service stops answering. The rule can be one or [several](#several-rules).
 
 ```json
 {
@@ -95,50 +95,94 @@ This one asks GitHub every 5 minutes for the last commit of `main` and calls the
 | `condition.method` | no | Default `GET` |
 | `condition.headers` | no | Same rules as `headers`. Credentials (`{{NAME}}`) work here and in the body |
 | `condition.body` | no | Text, up to 64 KB. Not with `GET` |
-| `condition.when` | yes | `change`, `status` or `body`: the rule, below |
-| `condition.status` | no | Only with `status`: the status to wait for, from 100 to 599. Default 200 |
-| `condition.expect` | with `body` | Only with `body`: the text to wait for, up to 64 KB |
-| `condition.match` | no | Only with `body`: how the answer compares with `expect`. `equals` (default), `not_equals`, `contains`, `not_contains`, `greater` or `less` |
+| `condition.when` | yes | The rule: `change`, `status`, `body` or `error`, below. Or `all` / `any`, to combine [several rules](#several-rules) |
+| `condition.status` | no | Only with `status`: the status to compare with, from 100 to 599. Default 200 |
+| `condition.expect` | with `body` | Only with `body`: the text to compare with, up to 64 KB. Not with the matches `exists` and `not_exists` |
+| `condition.match` | no | With `body` or `status`: how the answer compares. See the matches below. Default `equals` |
 | `condition.path` | no | Only with `change` and `body`: the field of a JSON answer to look at, instead of the whole body. Parts separated by dots: `data.status`, `items.0.name` |
+| `condition.rules` | with `all`, `any` | Only with `all` and `any`: from 1 to 10 rules |
 
-| `when` | The send goes out when |
+| `when` | The rule is met when |
 |---|---|
-| `change` | A 2xx answer is different from the last 2xx answer seen (status and body; headers are not compared). The first answer only sets what to compare with |
-| `status` | The answer has exactly the status `condition.status`. A redirect is not followed, so `301` can be waited for |
-| `body` | The body of a 2xx answer is `expect` (`equals`, ignoring spaces and line breaks at both ends), is not it (`not_equals`), has `expect` inside it (`contains`), does not have it (`not_contains`), or is a number above (`greater`) or below (`less`) the number in `expect` |
+| `change` | A 2xx answer is different from the last one that counted (status and body; headers are not compared). The first answer only sets what to compare with |
+| `status` | The status of the answer compares with `condition.status` the way `match` says: `equals` (default), `not_equals`, `greater`, `greater_or_equal`, `less` or `less_or_equal`. A redirect is not followed, so `301` can be waited for |
+| `body` | The body of a 2xx answer compares with `expect` the way `match` says |
+| `error` | There was no answer at all: a network error or a timeout. An answer with an error status is an answer: use `status` for it |
+
+| `match` | With `body`, the rule is met when the body (or the field at `path`) |
+|---|---|
+| `equals`, `not_equals` | Is `expect`, or is not. Spaces and line breaks at both ends do not count |
+| `contains`, `not_contains` | Has `expect` inside it, or does not |
+| `starts_with`, `ends_with` | Starts or ends with `expect`. Spaces and line breaks at both ends do not count |
+| `greater`, `greater_or_equal`, `less`, `less_or_equal` | Is a number above, at least, below or at most the number in `expect` |
+| `exists`, `not_exists` | Needs `path`, takes no `expect`: the JSON answer has the field (whatever its value, `null` included), or does not have it |
 
 With `path`, the rule looks at one field of a JSON answer and nothing else. `change` then ignores what else the answer carries (a date, a counter), and `body` can wait for a state or a number:
 
 ```json
 { "url": "https://api.example.com/jobs/42", "when": "body", "path": "job.state", "expect": "done" }
 { "url": "https://api.example.com/queue", "when": "body", "path": "pending", "match": "greater", "expect": "100" }
+{ "url": "https://api.example.com/jobs/42", "when": "body", "path": "job.finished_at", "match": "exists" }
 ```
 
-A text field is compared as it is; any other value, as its JSON (`12`, `true`, `{"a":1}`). An answer that is not JSON, or that does not have the field, is a condition not met.
+A text field is compared as it is; any other value, as its JSON (`12`, `true`, `{"a":1}`). An answer that is not JSON, or that does not have the field, is a rule not met (except, for a missing field, `not_exists`).
+
+#### Several rules
+
+With `when` `all` or `any`, the condition asks its address once and looks at the answer with every rule in `rules`: the send goes out when all of them are met, or when any of them is. Each rule has the fields of a single one (`when`, `status`, `expect`, `match`, `path`); a rule cannot be another group.
+
+```json
+{
+  "url": "https://api.example.com/repo/main",
+  "when": "all",
+  "rules": [
+    { "when": "change", "path": "sha" },
+    { "when": "body", "path": "ci", "expect": "green" }
+  ]
+}
+```
+
+This one waits for a new commit **whose tests passed**. A change held back by another rule is not lost: it is still a change at the next run, so the commit that arrives while the tests run goes out when they pass. (With `change`, what is compared is the last answer the send went out for.)
+
+```json
+{ "url": "https://app.example.com/health", "when": "any", "rules": [{ "when": "error" }, { "when": "status", "status": 500, "match": "greater_or_equal" }] }
+```
+
+And this one is met when the address is down: it does not answer, or answers 500 or more. With a recurrence, the send is the alert.
+
+The history says which rule decided: `Regra 2 de 2 não atendida: …`.
 
 #### Handing the answer to the delivery
 
-`{{condition}}` in the send's `body` or in a header's value becomes what the condition looked at: the field at `path`, or the whole body without one. It is how one step gives its result to the next: the build receives the commit that changed, the message carries the state that was waited for.
+What the condition's address answered can go on in the send's `body` and in its headers' values. It is how one step gives its result to the next: the build receives the commit that changed, the message carries the state that was waited for.
+
+| In the send | Becomes |
+|---|---|
+| `{{condition}}` | What the rule looked at: the field at `path`, or the whole body without one. With several rules, the whole body |
+| `{{condition.FIELD}}` | One field of a JSON answer, by its path: `{{condition.sha}}`, `{{condition.data.items.0.name}}`. As many as needed, whatever the rules look at |
+| `{{condition_status}}` | The status of the answer |
 
 ```json
 {
   "id": "build-on-push",
   "url": "https://ci.example.com/build",
-  "body": "{\"commit\":\"{{condition}}\"}",
+  "body": "{\"commit\":\"{{condition.sha}}\",\"author\":\"{{condition.author.name}}\"}",
   "recurrence": { "every": 5, "unit": "minutes" },
   "condition": { "url": "https://api.example.com/repo/main", "when": "change", "path": "sha" }
 }
 ```
 
-- Only the first 8192 characters go. In a header, line breaks become spaces.
+- A text field goes as it is; any other value, as its JSON. A field that cannot be read (the answer is not JSON, or does not have it) and anything asked of an address that did not answer (the `error` rule) go as nothing.
+- Only the first 8192 characters of each go, and 65536 of all together. In a header, line breaks become spaces.
 - The value goes in as it is, after the credentials: a `{{NAME}}` inside the answer is not swapped. Inside JSON, a value with quotes or backslashes would break the JSON.
-- Retries of the run carry the same value. In a send without a condition, `{{condition}}` is sent as it is.
+- Retries of the run carry the same values. In a send without a condition, `{{condition}}` is sent as it is.
 
+#### How it runs
 
 - The condition is asked **once per run**, before the first attempt. Retries are of the delivery and do not ask again.
 - A run whose condition is not met makes no request to the destination. It is kept in the history with `skipped: true` and does **not** count for `recurrence.max_runs`: `{"every": 1, "unit": "minutes", "max_runs": 1}` with a condition means "ask every minute, go out the first time it is met, then finish". Use `recurrence.end_time` to stop asking.
 - A send that does not repeat asks once: if the condition is not met, it ends as `concluido` without going out. To wait for something, use a recurrence.
-- A check that cannot be made (network error, timeout, a missing credential) is a condition not met. It is not retried and `on_failure_url` is not called: the next run asks again. With `change` and `body`, an answer that is not 2xx is not evaluated either, so an address that is down for a while does not look like a change.
+- A check that cannot be made (network error, timeout) meets only the `error` rule; every other rule is not met. A missing credential is a condition not met, whatever the rules. The check is not retried and `on_failure_url` is not called: the next run asks again. With `change` and `body`, an answer that is not 2xx is not evaluated either, so an address that is down for a while does not look like a change.
 - With `change`, the new answer is taken as seen when the send goes out. If the delivery then uses up its attempts, that change is not delivered again.
 - The check has the send's `timeout`, carries `X-Edge-Send-Id` and `X-Edge-Send-Run`, and reads up to 1 MB of the answer.
 - Editing a send's condition forgets the answer seen: the next one sets what to compare with again.
