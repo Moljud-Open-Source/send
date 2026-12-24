@@ -29,7 +29,10 @@ export type Spec = {
  * A request made before each run, and what its answer must be for the send to go out:
  * - `change`: a 2xx answer different from the last 2xx one seen (the first one only sets what to compare with);
  * - `status`: the answer has the status `status`;
- * - `body`: the body of a 2xx answer is `expect` (`match` "equals") or has it inside (`match` "contains").
+ * - `body`: the body of a 2xx answer compares with `expect` the way `match` says.
+ *
+ * `path` narrows `change` and `body` to one field of a JSON answer ("data.status",
+ * "items.0.name"), so what else the answer carries does not matter.
  */
 export type Condition = {
   url: string;
@@ -41,8 +44,12 @@ export type Condition = {
   status: number | null;
   /** Only with `when` "body". */
   expect: string | null;
-  match: "equals" | "contains" | null;
+  match: Match | null;
+  /** Only with `when` "change" or "body": the field of the JSON answer to look at. Null or absent (stored before it existed): the whole body. */
+  path?: string | null;
 };
+export const MATCHES = ["equals", "not_equals", "contains", "not_contains", "greater", "less"] as const;
+export type Match = (typeof MATCHES)[number];
 export const WHENS = ["change", "status", "body"] as const;
 export type When = (typeof WHENS)[number];
 
@@ -63,7 +70,7 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$/;
 /** Set by Edge Send itself on every delivery, or by the platform: a send cannot choose them. */
 const RESERVED = /^(x-edge-send-.*|host|content-length|connection|transfer-encoding)$/i;
 const FIELDS = ["id", "url", "method", "headers", "body", "time", "recurrence", "timeout", "retry", "on_failure_url", "comment", "condition"];
-const CONDITION_FIELDS = ["url", "method", "headers", "body", "when", "status", "expect", "match"];
+const CONDITION_FIELDS = ["url", "method", "headers", "body", "when", "status", "expect", "match", "path"];
 
 /** What the API shows in place of every header value. Sent back in a `PATCH`, it means "keep the stored value". */
 export const MASK = "********";
@@ -197,16 +204,23 @@ function checkCondition(value: unknown, fields: Fields): Condition | null {
   let match: Condition["match"] = null;
   if (when === "body") {
     expect = value.expect as string;
-    match = (value.match ?? "equals") as Condition["match"];
+    match = (value.match ?? "equals") as Match;
     if (typeof expect !== "string" || expect.trim() === "") fields["condition.expect"] = "Informe o texto esperado na resposta.";
     else if (bytes(expect) > MAX_BODY) fields["condition.expect"] = "O texto esperado passa de 64 KB.";
-    if (match !== "equals" && match !== "contains") fields["condition.match"] = "Use equals ou contains.";
+    else if ((match === "greater" || match === "less") && !Number.isFinite(Number(expect))) fields["condition.expect"] = "Com greater ou less, informe um número.";
+    if (!(MATCHES as readonly unknown[]).includes(match)) fields["condition.match"] = `Use ${MATCHES.join(", ")}.`;
   } else {
     if (given("expect")) fields["condition.expect"] = "Só se usa com when = body.";
     if (given("match")) fields["condition.match"] = "Só se usa com when = body.";
   }
 
-  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), when: when as When, status, expect, match };
+  const path = value.path === "" ? null : (value.path ?? null);
+  if (path !== null && when === "status") fields["condition.path"] = "Só se usa com when = change ou body.";
+  else if (path !== null && (typeof path !== "string" || path.length > 200 || path.split(".").some((part) => part.trim() === ""))) {
+    fields["condition.path"] = "Informe o caminho do campo no JSON, com as partes separadas por ponto, como data.status ou items.0.name.";
+  }
+
+  return { url: url as string, method: method as Method, headers, body: body === "" ? null : (body as string | null), when: when as When, status, expect, match, path: path as string | null };
 }
 
 /**

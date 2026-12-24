@@ -8,6 +8,12 @@ import { $, h, api, fill, icon, problem, toast } from "./ui.js";
 const STATES = { agendado: ["Agendado", ""], executando: ["Executando", "warn"], concluido: ["Concluído", "ok"], falho: ["Falhou", "bad"], pausado: ["Pausado", "warn"] };
 const UNITS = { minutes: ["minuto", "minutos"], hours: ["hora", "horas"], days: ["dia", "dias"], weeks: ["semana", "semanas"] };
 const MASK = "********"; // what the API shows instead of a header's value; sent back, it keeps the value
+/** How a condition compares the answer: in the form, and in the middle of a sentence. */
+const MATCHES = {
+  equals: ["É este texto", "for"], not_equals: ["É diferente deste texto", "for diferente de"],
+  contains: ["Contém este texto", "contiver"], not_contains: ["Não contém este texto", "não contiver"],
+  greater: ["É um número maior que este", "for maior que"], less: ["É um número menor que este", "for menor que"],
+};
 const WHENS = { change: "A resposta mudar", status: "Responder com um status", body: "Responder com um texto" };
 const PAGE = 50;
 
@@ -40,8 +46,9 @@ function every(recurrence) {
 /** The rule of a condition, in words. */
 function rule(condition) {
   if (condition.when === "status") return `Dispara se a consulta responder ${condition.status}`;
-  if (condition.when === "body") return ["Dispara se a resposta ", condition.match === "contains" ? "contiver " : "for ", code(condition.expect)];
-  return "Dispara se a resposta mudar desde a última consulta";
+  const subject = condition.path ? ["o campo ", code(condition.path), " da resposta "] : "a resposta ";
+  if (condition.when === "body") return ["Dispara se ", subject, MATCHES[condition.match]?.[1] ?? condition.match, " ", code(condition.expect)];
+  return ["Dispara se ", subject, "mudar desde a última consulta"];
 }
 
 function statusCode(value) {
@@ -253,18 +260,20 @@ function drawForm(send) {
   const cWhen = h("select", null, Object.entries(WHENS).map(([value, text]) => opt(value, text, before?.when ?? "change")));
   const cStatus = number(before?.status ?? 200, 100, 599);
   const cExpect = h("textarea", { class: "codearea", rows: 3, spellcheck: false, placeholder: "pronto" }, before?.expect ?? "");
-  const cMatch = h("select", null, opt("equals", "A resposta inteira é este texto", before?.match ?? "equals"), opt("contains", "A resposta contém este texto", before?.match));
+  const cMatch = h("select", null, Object.entries(MATCHES).map(([value, [text]]) => opt(value, text, before?.match ?? "equals")));
+  const cPath = input({ type: "text", value: before?.path ?? "", placeholder: "data.status", spellcheck: false, autocomplete: "off" });
+  const pathBox = fld("Campo do JSON (opcional)", cPath, { key: "condition.path", help: "Para olhar só um campo de uma resposta em JSON, e não a resposta inteira. As partes são separadas por ponto: data.status, items.0.name." });
   const statusBox = fld("Status esperado", cStatus, { key: "condition.status", help: "Dispara quando a consulta responde exatamente com este status. Um redirecionamento não é seguido." });
   const expectBox = h("div", { class: "stack" },
     fld("Comparação", cMatch, { key: "condition.match" }),
-    fld("Texto esperado", cExpect, { key: "condition.expect", help: "Comparado com o corpo de uma resposta 2xx. Espaços e quebras de linha nas pontas não contam." }));
+    fld("Texto esperado", cExpect, { key: "condition.expect", help: "Comparado com o corpo de uma resposta 2xx, ou com o campo escolhido. Espaços e quebras de linha nas pontas não contam." }));
   const changeBox = h("p", { class: "help" }, "A primeira consulta só guarda a resposta. Depois, o disparo sai cada vez que uma resposta 2xx vier diferente da anterior. Use com um disparo recorrente: cada repetição é uma consulta.");
   const conditionBox = h("div", { class: "stack" },
     h("div", { class: "row2" },
       fld("Método da consulta", cMethod, { key: "condition.method" }),
       fld("Disparar quando", cWhen, { key: "condition.when" })),
     fld("Endereço a consultar", cUrl, { key: "condition.url", help: "Apenas https:// em endereço público. O tempo limite é o mesmo do disparo." }),
-    statusBox, expectBox, changeBox,
+    statusBox, pathBox, expectBox, changeBox,
     h("div", { class: "fld" },
       h("span", { class: "lbl" }, "Headers da consulta"),
       cHeaders.rows,
@@ -276,6 +285,7 @@ function drawForm(send) {
     conditionBox.hidden = !conditional.checked;
     statusBox.hidden = cWhen.value !== "status";
     expectBox.hidden = cWhen.value !== "body";
+    pathBox.hidden = cWhen.value === "status";
     changeBox.hidden = cWhen.value !== "change";
   };
   conditional.addEventListener("change", syncCondition);
@@ -288,6 +298,7 @@ function drawForm(send) {
       url: cUrl.value.trim(), method: cMethod.value, headers: cHeaders.read(), body: cBody.value === "" ? null : cBody.value, when,
       ...(when === "status" ? { status: whole(cStatus) ?? 200 } : {}),
       ...(when === "body" ? { expect: cExpect.value, match: cMatch.value } : {}),
+      ...(when !== "status" && cPath.value.trim() !== "" ? { path: cPath.value.trim() } : {}),
     };
   };
 
@@ -362,6 +373,7 @@ function drawForm(send) {
       h("label", { class: "check" }, conditional, "Só disparar se uma condição for atendida"),
       conditionBox,
       h("p", { class: "help" }, "Uma execução em que a condição não é atendida não faz a requisição, aparece no histórico como “Não disparou” e não conta no máximo de execuções. Um disparo único consulta uma vez só."),
+      h("p", { class: "help" }, "Para repassar ao destino o que a consulta respondeu, escreva ", code("{{condition}}"), " no corpo ou em um header do disparo: vira a resposta da consulta, ou o campo escolhido."),
       h("p", { class: "err", data: { err: "condition" } })),
     h("section", { class: "panel" },
       h("h3", null, "Se falhar"),

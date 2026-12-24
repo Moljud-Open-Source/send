@@ -98,13 +98,42 @@ This one asks GitHub every 5 minutes for the last commit of `main` and calls the
 | `condition.when` | yes | `change`, `status` or `body`: the rule, below |
 | `condition.status` | no | Only with `status`: the status to wait for, from 100 to 599. Default 200 |
 | `condition.expect` | with `body` | Only with `body`: the text to wait for, up to 64 KB |
-| `condition.match` | no | Only with `body`: `equals` (default) or `contains` |
+| `condition.match` | no | Only with `body`: how the answer compares with `expect`. `equals` (default), `not_equals`, `contains`, `not_contains`, `greater` or `less` |
+| `condition.path` | no | Only with `change` and `body`: the field of a JSON answer to look at, instead of the whole body. Parts separated by dots: `data.status`, `items.0.name` |
 
 | `when` | The send goes out when |
 |---|---|
 | `change` | A 2xx answer is different from the last 2xx answer seen (status and body; headers are not compared). The first answer only sets what to compare with |
 | `status` | The answer has exactly the status `condition.status`. A redirect is not followed, so `301` can be waited for |
-| `body` | The body of a 2xx answer is `expect` (`equals`, ignoring spaces and line breaks at both ends) or has `expect` inside it (`contains`) |
+| `body` | The body of a 2xx answer is `expect` (`equals`, ignoring spaces and line breaks at both ends), is not it (`not_equals`), has `expect` inside it (`contains`), does not have it (`not_contains`), or is a number above (`greater`) or below (`less`) the number in `expect` |
+
+With `path`, the rule looks at one field of a JSON answer and nothing else. `change` then ignores what else the answer carries (a date, a counter), and `body` can wait for a state or a number:
+
+```json
+{ "url": "https://api.example.com/jobs/42", "when": "body", "path": "job.state", "expect": "done" }
+{ "url": "https://api.example.com/queue", "when": "body", "path": "pending", "match": "greater", "expect": "100" }
+```
+
+A text field is compared as it is; any other value, as its JSON (`12`, `true`, `{"a":1}`). An answer that is not JSON, or that does not have the field, is a condition not met.
+
+#### Handing the answer to the delivery
+
+`{{condition}}` in the send's `body` or in a header's value becomes what the condition looked at: the field at `path`, or the whole body without one. It is how one step gives its result to the next: the build receives the commit that changed, the message carries the state that was waited for.
+
+```json
+{
+  "id": "build-on-push",
+  "url": "https://ci.example.com/build",
+  "body": "{\"commit\":\"{{condition}}\"}",
+  "recurrence": { "every": 5, "unit": "minutes" },
+  "condition": { "url": "https://api.example.com/repo/main", "when": "change", "path": "sha" }
+}
+```
+
+- Only the first 8192 characters go. In a header, line breaks become spaces.
+- The value goes in as it is, after the credentials: a `{{NAME}}` inside the answer is not swapped. Inside JSON, a value with quotes or backslashes would break the JSON.
+- Retries of the run carry the same value. In a send without a condition, `{{condition}}` is sent as it is.
+
 
 - The condition is asked **once per run**, before the first attempt. Retries are of the delivery and do not ask again.
 - A run whose condition is not met makes no request to the destination. It is kept in the history with `skipped: true` and does **not** count for `recurrence.max_runs`: `{"every": 1, "unit": "minutes", "max_runs": 1}` with a condition means "ask every minute, go out the first time it is met, then finish". Use `recurrence.end_time` to stop asking.

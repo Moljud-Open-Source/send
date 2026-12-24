@@ -3,7 +3,7 @@ import type { Ctx } from "./http.ts";
 import { seconds } from "./http.ts";
 import { sha256 } from "./ids.ts";
 import { erase, FINAL, loadState, record, RETENTION_MS, save, sendDb, type State } from "./store.ts";
-import type { Unit } from "./validate.ts";
+import type { Match, Unit } from "./validate.ts";
 
 // What happens when a send wakes: deliver, and decide when it wakes next.
 //
@@ -18,7 +18,9 @@ import type { Unit } from "./validate.ts";
 // A send with a condition asks it first, once per run: another request, whose
 // answer says whether this run goes out. A run held back makes no request to
 // the destination, is kept in the history as skipped and does not count as a
-// run made. The check is not retried: the next run asks again.
+// run made. The check is not retried: the next run asks again. What the check
+// answered can go on in the delivery, as `{{condition}}`: it is how one step
+// hands its result to the next.
 //
 // The handler can run more than once for the same ring (see deps/alarms.ts),
 // so a delivery may be repeated: every request carries the headers
@@ -29,6 +31,9 @@ const UNIT_MS: Record<Unit, number> = { minutes: 60_000, hours: 3_600_000, days:
 const RESPONSE_LIMIT = 4096;
 /** How much of a condition's answer is read, to compare or to look into. */
 const CHECK_LIMIT = 1024 * 1024;
+/** How much of a condition's answer `{{condition}}` carries into the delivery. */
+const VALUE_LIMIT = 8 * 1024;
+const VALUE = /\{\{condition\}\}/g;
 const FAILURE_HOOK_TIMEOUT_MS = 10_000;
 /** A run of a recurring send that is late by less than this is still made; later than that, it is skipped. */
 export const LATE_START_MS = 60_000;
@@ -123,7 +128,7 @@ async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>):
 }
 
 /** One request to the destination. Never throws: a failure is an outcome. */
-async function deliver(ctx: Ctx, state: State, attempt: number): Promise<Outcome> {
+async function deliver(ctx: Ctx, state: State, attempt: number, value: string | null): Promise<Outcome> {
   const { spec } = state;
   // Credentials are read now, not when the send was registered: a token replaced since then is the one that goes.
   const filled = await fillIn(ctx, spec.headers, spec.body).catch((error: unknown) => ({ failed: error }));
@@ -131,14 +136,18 @@ async function deliver(ctx: Ctx, state: State, attempt: number): Promise<Outcome
   if ("missing" in filled) {
     return { status_code: null, error: `Credencial não cadastrada: ${filled.missing.join(", ")}. A requisição não foi feita.`, response_body: null };
   }
-  const headers = new Headers(filled.headers);
+  // After the credentials, never before: an answer that says "{{TOKEN}}" must not get a credential's value.
+  const line = (value ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim(); // a header is one line
+  const body = value === null || filled.body === null ? filled.body : filled.body.replace(VALUE, () => value);
+  const headers = new Headers();
+  for (const [name, text] of Object.entries(filled.headers)) headers.set(name, value === null ? text : text.replace(VALUE, () => line));
   headers.set("X-Edge-Send-Id", state.id);
   headers.set("X-Edge-Send-Run", String(state.run));
   headers.set("X-Edge-Send-Attempt", String(attempt));
   try {
     return await within(spec.timeout * 1000, async (signal) => {
       // A redirect is not followed: it could lead where a send is not allowed to go. It counts as a failure.
-      const response = await ctx.http.fetch(spec.url, { method: spec.method, headers, body: filled.body ?? undefined, redirect: "manual", signal });
+      const response = await ctx.http.fetch(spec.url, { method: spec.method, headers, body: body ?? undefined, redirect: "manual", signal });
       return { status_code: response.status, error: null, response_body: await head(response) };
     });
   } catch (error) {
@@ -147,8 +156,39 @@ async function deliver(ctx: Ctx, state: State, attempt: number): Promise<Outcome
   }
 }
 
-/** What came of a condition. `seen` is the answer to compare the next one with (`change` only). */
-type Check = { met: boolean; status_code: number | null; note: string; seen?: string };
+/**
+ * What came of a condition. `seen` is the answer to compare the next one with
+ * (`change` only); `value` is what was looked at, for `{{condition}}`.
+ */
+type Check = { met: boolean; status_code: number | null; note: string; seen?: string; value?: string };
+
+/** The field at `path` of a JSON text, as text: a string as it is, anything else as JSON. Or why it could not be read. */
+function field(text: string, path: string): { value: string } | { note: string } {
+  let at: unknown;
+  try {
+    at = JSON.parse(text);
+  } catch {
+    return { note: `A resposta não é um JSON: o campo ${path} não pôde ser lido.` };
+  }
+  for (const part of path.split(".")) {
+    if (typeof at !== "object" || at === null || !Object.hasOwn(at, part)) return { note: `A resposta não tem o campo ${path}.` };
+    at = (at as Record<string, unknown>)[part];
+  }
+  return { value: typeof at === "string" ? at : JSON.stringify(at) };
+}
+
+/** Whether `text` compares with `expect` the way `match` says, and how to say it. */
+function compare(text: string, expect: string, match: Match, subject: string): { met: boolean; note: string } {
+  const [a, b] = [text.trim(), expect.trim()];
+  if (match === "greater" || match === "less") {
+    if (a === "" || !Number.isFinite(Number(a))) return { met: false, note: `${subject} não é um número.` };
+    const met = match === "greater" ? Number(a) > Number(b) : Number(a) < Number(b);
+    return { met, note: `${subject} ${met ? "" : "não "}é ${match === "greater" ? "maior" : "menor"} que ${b}.` };
+  }
+  const holds = match === "equals" || match === "not_equals" ? a === b : text.includes(expect);
+  const [yes, no] = match === "equals" || match === "not_equals" ? ["é o texto esperado", "não é o texto esperado"] : ["contém o texto esperado", "não contém o texto esperado"];
+  return { met: holds === (match === "equals" || match === "contains"), note: `${subject} ${holds ? yes : no}.` };
+}
 
 /** Asks the condition of the send. Never throws: a check that could not be made is a condition not met. */
 async function check(ctx: Ctx, state: State): Promise<Check> {
@@ -173,23 +213,25 @@ async function check(ctx: Ctx, state: State): Promise<Check> {
     return unmet(`A consulta da condição falhou: ${message === "timeout" ? `sem resposta em ${state.spec.timeout} s` : message.slice(0, 300)}.`);
   }
 
+  const whole = new TextDecoder().decode(answer);
   if (condition.when === "status") {
     const met = status === condition.status;
-    return { met, status_code: status, note: met ? `A consulta respondeu ${status}.` : `A consulta respondeu ${status}, e não ${condition.status}.` };
+    return { met, status_code: status, value: whole, note: met ? `A consulta respondeu ${status}.` : `A consulta respondeu ${status}, e não ${condition.status}.` };
   }
   // An error of the consulted address is not an answer to compare: it would look like a change, twice.
   if (status < 200 || status > 299) return unmet(`A consulta respondeu ${status}: só uma resposta 2xx é avaliada.`, status);
+  const path = condition.path ?? null;
+  const looked = path === null ? { value: whole } : field(whole, path);
+  if ("note" in looked) return unmet(looked.note, status);
+  const value = looked.value;
   if (condition.when === "body") {
-    const text = new TextDecoder().decode(answer);
-    const expect = condition.expect ?? "";
-    const met = condition.match === "contains" ? text.includes(expect) : text.trim() === expect.trim();
-    const what = condition.match === "contains" ? "contém o texto esperado" : "é o texto esperado";
-    return { met, status_code: status, note: met ? `A resposta ${what}.` : `A resposta não ${what}.` };
+    return { ...compare(value, condition.expect ?? "", condition.match ?? "equals", path === null ? "A resposta" : `O campo ${path}`), status_code: status, value };
   }
-  const seen = `${status}:${await sha256(answer)}`;
+  // With a path, only the field is compared: what else the answer carries (a date, a counter) is not a change.
+  const seen = `${status}:${await sha256(path === null ? answer : value)}`;
   if (!state.seen) return { met: false, status_code: status, seen, note: "Primeira resposta guardada: o disparo sai quando ela mudar." };
   const met = seen !== state.seen;
-  return { met, status_code: status, seen, note: met ? "A resposta mudou." : "A resposta não mudou." };
+  return { met, status_code: status, seen, value, note: met ? "A resposta mudou." : "A resposta não mudou." };
 }
 
 /** Tells `on_failure_url` that a run used up its attempts. Best effort: its own failure is only logged. */
@@ -264,12 +306,13 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
     }
     // Kept before delivering: if this ring is repeated, the run goes out without asking again.
     current.passed = current.run;
+    current.value = state.value = (checked.value ?? "").slice(0, VALUE_LIMIT);
     current.status = "executando";
     await save(ctx, db, current);
   }
 
   const started = Date.now();
-  const outcome = await deliver(ctx, state, attempt);
+  const outcome = await deliver(ctx, state, attempt, state.spec.condition ? (state.value ?? null) : null);
   const duration = Date.now() - started;
   const end = now + (Date.now() - began);
 
@@ -302,6 +345,7 @@ export async function wake(ctx: Ctx, id: string, time: Date): Promise<void> {
 
   current.runs_done++;
   current.passed = null;
+  current.value = null;
   // A next run whose time passed while this one was out is still made, if it is late by less than a minute.
   if (recurrence) schedule(current, end, current.run + 1, LATE_START_MS);
   else finish(current, ok ? "concluido" : "falho", end);

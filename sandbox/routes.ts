@@ -216,6 +216,7 @@ export function sendRoutes(server: Server, ctx: Ctx): void {
     // Another condition has another answer: what was seen of the old one is not compared with it.
     if (JSON.stringify(spec.condition ?? null) !== JSON.stringify(state.spec.condition ?? null)) state.seen = null;
     state.passed = null;
+    state.value = null;
     state.spec = spec;
     state.rev++;
     if (rescheduled) {

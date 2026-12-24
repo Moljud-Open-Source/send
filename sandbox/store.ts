@@ -48,6 +48,8 @@ export type State = {
   seen?: string | null;
   /** The run whose condition was already met, so a retry or a repeated ring does not ask again. */
   passed?: number | null;
+  /** What the condition of the `passed` run answered: what `{{condition}}` becomes in its delivery and in its retries. */
+  value?: string | null;
   /** Grows with every change made through the API, so a delivery in flight notices it. */
   rev: number;
   /** The index does not yet show this state. */

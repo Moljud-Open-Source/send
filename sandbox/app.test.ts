@@ -490,7 +490,7 @@ export default function ({ test, assert }: Tests) {
       const checked = of(condition);
       return "fields" in checked ? Object.keys(checked.fields).sort() : [];
     };
-    const base = { url: CHECK, method: "GET", headers: {}, body: null };
+    const base = { url: CHECK, method: "GET", headers: {}, body: null, path: null };
     assert.equal(spec({ url: CHECK, when: "change" }), { ...base, when: "change", status: null, expect: null, match: null });
     assert.equal(spec({ url: CHECK, when: "status" }), { ...base, when: "status", status: 200, expect: null, match: null });
     assert.equal(spec({ url: CHECK, when: "body", expect: "pronto", method: "post", body: "{}" }), { ...base, method: "POST", body: "{}", when: "body", status: null, expect: "pronto", match: "equals" });
@@ -501,13 +501,60 @@ export default function ({ test, assert }: Tests) {
     assert.equal(wrong({ url: CHECK, when: "body", match: "regex" }), ["condition.expect", "condition.match"]);
     assert.equal(wrong({ url: CHECK, when: "change", body: "x" }), ["condition.body"], "a GET takes no body");
     assert.equal(wrong("change"), ["condition"]);
+    assert.equal(spec({ url: CHECK, when: "body", expect: " 10 ", match: "greater", path: "data.count" }), { ...base, when: "body", status: null, expect: " 10 ", match: "greater", path: "data.count" });
+    assert.equal(spec({ url: CHECK, when: "change", path: "" })?.path, null);
+    assert.equal(wrong({ url: CHECK, when: "body", expect: "dez", match: "less" }), ["condition.expect"], "greater and less compare numbers");
+    assert.equal(wrong({ url: CHECK, when: "status", path: "a" }), ["condition.path"]);
+    assert.equal(wrong({ url: CHECK, when: "change", path: "a..b" }), ["condition.path"]);
+  });
+
+  scene("a condition can look at one field of a JSON answer, compare it in more ways, and hand it to the delivery", async (app, world) => {
+    const time = soon();
+    await call(app, "PUT", "/credentials/TOKEN_DO_PASSO", { value: "segredo-do-passo" });
+    const every = { every: 1, unit: "hours" };
+    const body = (condition: Json) => ({ url: CHECK, when: "body", ...condition });
+    world.checkAnswers = [[200, '{"job":{"state":"running","done":3},"at":1}'], [200, "não é json"], [200, '{"job":{"state":"done {{TOKEN_DO_PASSO}}\\n","done":12},"at":2}']];
+
+    assert.equal((await create(app, { id: "campo", time, recurrence: { ...every, max_runs: 1 }, retry: { max_trys: 2, delay: 60 }, headers: { "X-State": "{{condition}}" }, body: '{"state":"{{condition}}","k":"{{TOKEN_DO_PASSO}}"}', condition: body({ path: "job.state", expect: "running", match: "not_equals" }) })).status, 201);
+    world.answers = [200, 500, 200];
+    await app.runAlarms(time * 1000);
+    await app.runAlarms(time * 1000 + HOUR);
+    assert.equal([world.checks.length, world.hits.length], [2, 0]);
+    await app.runAlarms(time * 1000 + 3 * HOUR);
+    assert.equal(world.hits.map((hit) => [hit.headers["x-state"], hit.body]), [
+      ["done {{TOKEN_DO_PASSO}}", '{"state":"done {{TOKEN_DO_PASSO}}\n","k":"segredo-do-passo"}'],
+    ], "the answer goes into the delivery as it came: a credential's name in it is not swapped");
+    assert.equal((await executions(app, "campo")).map((row) => row.condition), ["O campo job.state é o texto esperado.", "A resposta não é um JSON: o campo job.state não pôde ser lido.", "O campo job.state não é o texto esperado."]);
+
+    // From here on the address gives its last answer. A retry carries the same value without asking again.
+    for (const [id, condition] of Object.entries({
+      maior: { path: "job.done", expect: "10", match: "greater" }, menor: { path: "job.done", expect: "10", match: "less" },
+      "nao-numero": { path: "job.state", expect: "10", match: "greater" }, "sem-campo": { path: "job.missing", expect: "x" }, "nao-contem": { expect: "running", match: "not_contains" },
+    })) assert.equal((await create(app, { id, time, body: "{{condition}}", retry: { max_trys: 2, delay: 60 }, condition: body(condition) })).status, 201, id);
+    world.hits.length = 0;
+    world.checks.length = 0;
+    world.answers = [500, 500];
+    await app.runAlarms(time * 1000 + 4 * HOUR);
+    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-id"], hit.headers["x-edge-send-attempt"], hit.body.slice(0, 8)]).sort(), [["maior", "1", "12"], ["maior", "2", "12"], ["nao-contem", "1", '{"job":{'], ["nao-contem", "2", '{"job":{']]);
+    assert.equal(world.checks.length, 5, "one question per send, none for the retries");
+    assert.equal([(await executions(app, "menor"))[0]!.condition, (await executions(app, "nao-numero"))[0]!.condition, (await executions(app, "sem-campo"))[0]!.condition, (await executions(app, "maior"))[0]!.condition],
+      ["O campo job.done não é menor que 10.", "O campo job.state não é um número.", "A resposta não tem o campo job.missing.", "O campo job.done é maior que 10."]);
+
+    // `change` with a path: only the field counts, not what else the answer carries.
+    world.checkAnswers = [[200, '{"sha":"a","at":1}'], [200, '{"sha":"a","at":2}'], [200, '{"sha":"b","at":3}']];
+    const later = soon(DAY);
+    assert.equal((await create(app, { id: "so-o-campo", time: later, recurrence: every, body: "sha={{condition}}", condition: { url: CHECK, when: "change", path: "sha" } })).status, 201);
+    world.hits.length = 0;
+    await app.runAlarms(later * 1000 + 2 * HOUR);
+    assert.equal(world.hits.map((hit) => [hit.headers["x-edge-send-run"], hit.body]), [["2", "sha=b"]]);
+    assert(!JSON.stringify([await get(app, "campo"), await executions(app, "campo")]).includes("segredo"), "no route returns a value");
   });
 
   scene("a send that waits for a change goes out only when the answer of its condition is another", async (app, world) => {
     const time = soon();
     world.checkAnswers = [[200, "v1"], [200, "v1"], [500, "fora do ar"], [200, "v1"], [200, "v2"], [200, "v2"], [200, "v3"]];
     const made = await create(app, { id: "repo", time, recurrence: { every: 1, unit: "hours", max_runs: 2 }, condition: { url: CHECK, when: "change", headers: { Accept: "text/plain" } } });
-    assert.equal([made.status, made.data.condition], [201, { url: CHECK, method: "GET", headers: { Accept: "********" }, body: null, when: "change", status: null, expect: null, match: null }]);
+    assert.equal([made.status, made.data.condition], [201, { url: CHECK, method: "GET", headers: { Accept: "********" }, body: null, when: "change", status: null, expect: null, match: null, path: null }]);
 
     await app.runAlarms(time * 1000 + 3 * HOUR);
     let send = await get(app, "repo");
